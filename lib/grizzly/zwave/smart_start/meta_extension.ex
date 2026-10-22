@@ -51,7 +51,7 @@ defmodule Grizzly.ZWave.SmartStart.MetaExtension do
   - `:failing` - the node in the provisioning list is included in the network
     but is now marked as failing
   """
-  @type network_status() :: :pending | :passive | :ignored
+  @type network_status() :: :not_in_network | :included | :failing
 
   @typedoc """
   Id of the manufacturer for the product id extension
@@ -155,7 +155,8 @@ defmodule Grizzly.ZWave.SmartStart.MetaExtension do
     the default 512 seconds
   * `:name_information` - used to advertise the name of the node
   * `:network_status` - used to advertise if the node is in the network and its
-    node id
+    node ID (0 means unassigned). Both two-byte classic and four-byte LR-capable
+    values are decoded; LR identities are encoded in the four-byte form.
   * `:product_id` - used to advertise product identifying data
   * `:product_type` - used to advertise the product type data
   * `:smart_start_inclusion_setting` - used to advertise the smart start
@@ -172,7 +173,7 @@ defmodule Grizzly.ZWave.SmartStart.MetaExtension do
           | {:location_information, information_location()}
           | {:max_inclusion_request_interval, inclusion_interval()}
           | {:name_information, information_name()}
-          | {:network_status, {ZWave.node_id(), atom()}}
+          | {:network_status, {ZWave.node_id(), network_status()}}
           | {:product_id, product_id_values()}
           | {:product_type, product_type_values()}
           | {:smart_start_inclusion_setting, inclusion_setting()}
@@ -241,8 +242,10 @@ defmodule Grizzly.ZWave.SmartStart.MetaExtension do
     [set_circuital_bit(@name_information, 0), length(name), name]
   end
 
-  # Encodes for Long Range not enabled
-  defp encode_extension({:network_status, {node_id, status}}) do
+  # Keep the two-byte classic form for compatibility; LR uses this TLV's own
+  # four-byte layout, with a zero classic ID (not the Serial API 0xff sentinel).
+  defp encode_extension({:network_status, {node_id, status}})
+       when node_id in 0..232 or node_id in 256..4000 do
     status =
       case status do
         :not_in_network -> 0x00
@@ -250,7 +253,9 @@ defmodule Grizzly.ZWave.SmartStart.MetaExtension do
         :failing -> 0x02
       end
 
-    [set_circuital_bit(@network_status, 0), 0x02, node_id, status]
+    if node_id in 256..4000,
+      do: [set_circuital_bit(@network_status, 0), 0x04, 0, status, <<node_id::16>>],
+      else: [set_circuital_bit(@network_status, 0), 0x02, node_id, status]
   end
 
   defp encode_extension({:product_id, {manu_id, prod_id, prod_type, version}}) do
@@ -301,7 +306,10 @@ defmodule Grizzly.ZWave.SmartStart.MetaExtension do
   end
 
   @doc """
-  Parse the binary into the list of extensions
+  Parse the binary into the list of extensions.
+
+  Complete unsupported Network Status values are retained as `:unknown` raw
+  extensions. Truncated TLV framing raises instead of returning a partial list.
   """
   @spec parse(binary()) :: [extension()]
   def parse(binary) do
@@ -370,29 +378,17 @@ defmodule Grizzly.ZWave.SmartStart.MetaExtension do
     do_parse(rest, [ext | extensions])
   end
 
-  # When Long Range is enabled
   defp do_parse(
-         <<@network_status::7, 0::1, 0x04, node_id, status_byte, _long_range_node_id::16,
-           rest::binary>>,
+         <<@network_status::7, 0::1, len, value::binary-size(len), rest::binary>>,
          extensions
        ) do
-    status = decode_status(status_byte)
+    extension =
+      case network_identity(value) do
+        {:ok, node, status} -> {:network_status, {node, decode_status(status)}}
+        :unknown -> {:unknown, <<@network_status::7, 0::1, len, value::binary>>}
+      end
 
-    ext = {:network_status, {node_id, status}}
-
-    do_parse(rest, [ext | extensions])
-  end
-
-  # When Long Range is NOT enabled
-  defp do_parse(
-         <<@network_status::7, 0::1, 0x02, node_id, status_byte, rest::binary>>,
-         extensions
-       ) do
-    status = decode_status(status_byte)
-
-    ext = {:network_status, {node_id, status}}
-
-    do_parse(rest, [ext | extensions])
+    do_parse(rest, [extension | extensions])
   end
 
   defp do_parse(
@@ -451,6 +447,19 @@ defmodule Grizzly.ZWave.SmartStart.MetaExtension do
 
     do_parse(rest, [ext | extensions])
   end
+
+  # The classic byte remains authoritative when present, preserving existing
+  # classic decoding even when the unused LR bytes contain legacy padding.
+  defp network_identity(<<node, status, _lr::16>>)
+       when node in 1..232 and status in 0..2, do: {:ok, node, status}
+
+  defp network_identity(<<0, status, node::16>>)
+       when (node == 0 or node in 256..4000) and status in 0..2, do: {:ok, node, status}
+
+  defp network_identity(<<node, status>>)
+       when node in 0..232 and status in 0..2, do: {:ok, node, status}
+
+  defp network_identity(_), do: :unknown
 
   defp unmask_keys(byte) do
     Enum.reduce(Security.keys(), [], fn key, keys ->

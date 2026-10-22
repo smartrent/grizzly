@@ -140,6 +140,119 @@ defmodule Grizzly.ZWave.SmartStart.MetaExtensionTest do
     end
   end
 
+  describe "Network Status LR identity" do
+    test "uses the LR field when the classic field is zero" do
+      for node <- [256, 310, 4000],
+          {byte, status} <- [{0, :not_in_network}, {1, :included}, {2, :failing}] do
+        assert [network_status: {^node, ^status}] =
+                 MetaExtension.parse(<<0x6E, 4, 0, byte, node::16>>)
+      end
+    end
+
+    test "encodes LR without narrowing and round trips its semantic identity" do
+      for node <- [256, 310, 4000] do
+        assert <<0x6E, 4, 0, 1, node::16>> ==
+                 MetaExtension.encode({:network_status, {node, :included}})
+
+        assert [network_status: {^node, :included}] =
+                 MetaExtension.parse(MetaExtension.encode({:network_status, {node, :included}}))
+      end
+    end
+  end
+
+  describe "Network Status validation and composition" do
+    test "unassigned and classic IDs retain both supported layouts" do
+      for node <- [0, 1, 232] do
+        assert [network_status: {^node, :included}] = MetaExtension.parse(<<0x6E, 2, node, 1>>)
+
+        assert [network_status: {^node, :included}] =
+                 MetaExtension.parse(<<0x6E, 4, node, 1, 0::16>>)
+      end
+
+      # Preserve the classic byte's established precedence over unused padding.
+      assert [network_status: {7, :included}] = MetaExtension.parse(<<0x6E, 4, 7, 1, 310::16>>)
+      assert <<0x6E, 2, 7, 1>> = MetaExtension.encode({:network_status, {7, :included}})
+    end
+
+    test "invalid Network Status values remain raw unknown TLVs, without consuming neighbors" do
+      for tlv <- [
+            <<0x6E, 0>>,
+            <<0x6E, 1, 0>>,
+            <<0x6E, 3, 0, 1, 1>>,
+            <<0x6E, 5, 0, 1, 1, 2, 3>>,
+            <<0x6E, 2, 7, 3>>,
+            <<0x6E, 4, 0, 255, 310::16>>,
+            <<0x6E, 2, 233, 1>>,
+            <<0x6E, 2, 255, 1>>,
+            <<0x6E, 4, 0, 1, 255::16>>,
+            <<0x6E, 4, 0, 1, 4001::16>>,
+            <<0x6E, 4, 0, 1, 65535::16>>,
+            <<0x6F, 4, 0, 1, 310::16>>
+          ] do
+        assert [unknown: ^tlv, name_information: "LR"] =
+                 MetaExtension.parse(tlv <> <<0x64, 2, "LR">>)
+      end
+    end
+
+    test "truncated lengths cannot become a successful partial parse" do
+      complete = <<0x6E, 4, 0, 1, 310::16>>
+
+      for length <- 1..5 do
+        assert_raise FunctionClauseError, fn ->
+          MetaExtension.parse(binary_part(complete, 0, length))
+        end
+      end
+
+      assert_raise FunctionClauseError, fn -> MetaExtension.parse(complete <> <<0xFC, 2, 1>>) end
+    end
+
+    test "reserved and out-of-range IDs cannot be encoded by narrowing" do
+      for node <- [-1, 233, 255, 4001, 65536] do
+        assert_raise FunctionClauseError, fn ->
+          MetaExtension.encode({:network_status, {node, :included}})
+        end
+      end
+    end
+
+    test "mixed extensions preserve unknown bytes, identity, status and ordering" do
+      vendor = <<0xFC, 100, :binary.copy(<<0x55>>, 100)::binary>>
+      bytes = <<0x64, 2, "LR">> <> vendor <> <<0x6E, 4, 0, 2, 310::16, 0x6D, 1, 2>>
+      extensions = MetaExtension.parse(bytes)
+
+      assert [
+               name_information: "LR",
+               unknown: ^vendor,
+               network_status: {310, :failing},
+               bootstrapping_mode: :long_range
+             ] = extensions
+
+      assert bytes == Enum.map_join(extensions, &MetaExtension.encode/1)
+    end
+
+    test "both provisioning report codecs round trip a full LR identity" do
+      alias Grizzly.ZWave
+      alias Grizzly.ZWave.Command
+      alias Grizzly.ZWave.Commands
+      alias Grizzly.ZWave.DSK
+
+      for name <- [:node_provisioning_report, :node_provisioning_list_iteration_report] do
+        dsk = DSK.new(<<310::128>>)
+        metadata = [network_status: {310, :included}, unknown: <<0xFC, 3, 1, 2, 3>>]
+        params = [seq_number: 7, dsk: dsk, meta_extensions: metadata]
+
+        params =
+          if name == :node_provisioning_list_iteration_report,
+            do: Keyword.put(params, :remaining_count, 0),
+            else: params
+
+        command = Commands.create!(name, params)
+        assert {:ok, decoded} = ZWave.from_binary(ZWave.to_binary(command))
+        assert Command.param!(decoded, :meta_extensions) == metadata
+        assert Command.param!(decoded, :dsk) == dsk
+      end
+    end
+  end
+
   describe "product id" do
     test "encodes" do
       expected_binary = <<0x02, 0x08, 0xFF, 0xFF, 0xEE, 0xEE, 0xAA, 0xAA, 0x01, 0x02>>

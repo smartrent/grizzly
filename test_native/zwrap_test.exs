@@ -656,4 +656,77 @@ defmodule Grizzly.Backends.ZwrapTest do
     assert inspect(reason) =~ "conflicting Grizzly/Zwrap initialization setting"
     refute_receive {:zwrap_started, _}
   end
+
+  test "provisioning get and iteration retain LR identity and unknown metadata", %{controller: c} do
+    dsk = DSK.new(<<310::128>>)
+    vendor = <<0xFC, 100, :binary.copy(<<0x55>>, 100)::binary>>
+    tlv = <<0x6E, 4, 0, 1, 310::16>> <> vendor
+
+    for kind <- [:get, :iterate] do
+      task =
+        Task.async(fn ->
+          if kind == :get,
+            do: Grizzly.Network.get_node_provisioning(dsk),
+            else: Grizzly.Network.list_node_provisionings(255)
+        end)
+
+      {event, fields} =
+        if kind == :get do
+          assert_receive {:native_call, :get_provision, [_]}
+          {:provision_report, %{}}
+        else
+          assert_receive {:native_call, :iter_get_provision, [seq, 255]}
+          {:provision_iter_report, %{seq_no: seq, remaining: 0}}
+        end
+
+      API.emit(c, event, Map.merge(fields, %{dsk: dsk.raw, dsk_length: 16, tlv: tlv}))
+      assert {:ok, %Report{command: command}} = Task.await(task)
+
+      assert Command.param!(command, :meta_extensions) == [
+               network_status: {310, :included},
+               unknown: vendor
+             ]
+    end
+  end
+
+  test "malformed terminal provisioning metadata is an error, not a backend crash or stuck query",
+       %{controller: c} do
+    Grizzly.subscribe(:native_event)
+    backend = Process.whereis(Backend)
+    dsk = DSK.new(<<310::128>>)
+
+    for kind <- [:get, :iterate] do
+      task =
+        Task.async(fn ->
+          if kind == :get,
+            do: Grizzly.Network.get_node_provisioning(dsk),
+            else: Grizzly.Network.list_node_provisionings(255)
+        end)
+
+      {event, fields} =
+        if kind == :get do
+          assert_receive {:native_call, :get_provision, [_]}
+          {:provision_report, %{}}
+        else
+          assert_receive {:native_call, :iter_get_provision, [seq, 255]}
+          {:provision_iter_report, %{seq_no: seq, remaining: 0}}
+        end
+
+      API.emit(c, event, Map.merge(fields, %{dsk: dsk.raw, tlv: <<0x6E, 4, 0, 1, 1>>}))
+      assert {:error, :invalid_provisioning_metadata} = Task.await(task)
+
+      assert_receive {:grizzly, :native_event,
+                      %{event: :native_error, fields: %{reason: :invalid_provisioning_metadata}}}
+
+      assert Process.whereis(Backend) == backend
+      assert :sys.get_state(Backend).operations == %{}
+    end
+
+    task = Task.async(fn -> Grizzly.Network.get_node_provisioning(dsk) end)
+    assert_receive {:native_call, :get_provision, [_]}
+    API.emit(c, :provision_report, %{dsk: dsk.raw, tlv: <<0x6E, 4, 0, 1, 310::16>>})
+    assert {:ok, %Report{command: command}} = Task.await(task)
+    assert Command.param!(command, :meta_extensions) == [network_status: {310, :included}]
+  end
+
 end

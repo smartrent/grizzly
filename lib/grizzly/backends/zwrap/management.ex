@@ -276,22 +276,55 @@ defmodule Grizzly.Backends.Zwrap.Management do
     )
   end
 
-  def handle_event(state, :provision_report, fields) do
-    finish(state, :provision, :node_provisioning_report,
-      dsk: NodeProvisioning.optional_binary_to_dsk(fields.dsk),
-      meta_extensions: MetaExtension.parse(fields[:tlv] || <<>>)
-    )
-  end
+  def handle_event(state, :provision_report, fields),
+    do: provision_report(state, :provision, :node_provisioning_report, fields, [])
 
-  def handle_event(state, :provision_iter_report, fields) do
-    finish(state, :provision_iteration, :node_provisioning_list_iteration_report,
-      dsk: NodeProvisioning.optional_binary_to_dsk(fields.dsk),
-      remaining_count: fields.remaining,
-      meta_extensions: MetaExtension.parse(fields[:tlv] || <<>>)
-    )
-  end
+  def handle_event(state, :provision_iter_report, fields),
+    do:
+      provision_report(
+        state,
+        :provision_iteration,
+        :node_provisioning_list_iteration_report,
+        fields,
+        remaining_count: fields.remaining
+      )
 
   def handle_event(state, _event, _fields), do: state
+
+  defp provision_report(state, key, name, fields, extra) do
+    case provisioning_metadata(fields[:tlv] || <<>>) do
+      {:ok, extensions} ->
+        finish(
+          state,
+          key,
+          name,
+          [
+            dsk: NodeProvisioning.optional_binary_to_dsk(fields.dsk),
+            meta_extensions: extensions
+          ] ++ extra
+        )
+
+      {:error, reason} ->
+        Grizzly.Events.broadcast_event(:native_event, %{
+          event: :native_error,
+          fields: %{reason: reason, event: name}
+        })
+
+        # Get/iteration has delivered its terminal native callback. Metadata
+        # failure is a query error, not a successful report or RF cancellation.
+        if entry = state.operations[key],
+          do: send(entry.pid, {:backend_rejected, entry.ref, reason})
+
+        %{state | operations: Map.delete(state.operations, key)}
+    end
+  end
+
+  defp provisioning_metadata(tlv) do
+    {:ok, MetaExtension.parse(tlv)}
+  rescue
+    _ in [ArgumentError, FunctionClauseError, CaseClauseError, MatchError] ->
+      {:error, :invalid_provisioning_metadata}
+  end
 
   defp inclusion_info(%{
          node_id: node,
