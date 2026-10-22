@@ -2,10 +2,11 @@ defmodule Grizzly.Backends.Zwrap.Management do
   @moduledoc false
 
   alias Grizzly.ZWave.Command
-  alias Grizzly.ZWave.CommandClasses.NetworkManagementInclusion, as: NMI
+  alias Grizzly.ZWave.CommandClasses
   alias Grizzly.ZWave.CommandClasses.NodeProvisioning
   alias Grizzly.ZWave.Commands
   alias Grizzly.ZWave.Commands.NodeInformationSend
+  alias Grizzly.ZWave.DeviceClasses
   alias Grizzly.ZWave.DSK
   alias Grizzly.ZWave.Security
   alias Grizzly.ZWave.SmartStart.MetaExtension
@@ -216,7 +217,7 @@ defmodule Grizzly.Backends.Zwrap.Management do
   end
 
   def handle_event(state, :inclusion_status, fields) do
-    if fields.status in [
+    if Map.get(fields, :status) in [
          :done,
          :failed,
          :security_failed,
@@ -232,21 +233,24 @@ defmodule Grizzly.Backends.Zwrap.Management do
           _ -> :failed
         end
 
-      classes = fields[:command_class_bytes] || <<>>
+      case inclusion_info(fields) do
+        {:ok, info} ->
+          finish(
+            state,
+            :inclusion,
+            :node_add_status,
+            [status: status, node_id: fields.node_id] ++ Map.to_list(info)
+          )
 
-      info =
-        NMI.parse_node_info(
-          <<byte_size(classes) + 6, fields[:properties1] || 0, fields[:properties2] || 0,
-            fields[:basic_device_class] || 0, fields[:generic_device_class] || 0,
-            fields[:specific_device_class] || 0, classes::binary>>
-        )
+        {:error, :invalid_inclusion_event} ->
+          # Keep native ownership reserved: malformed data is not a terminal outcome.
+          Grizzly.Events.broadcast_event(:native_event, %{
+            event: :native_error,
+            fields: %{reason: :invalid_inclusion_event}
+          })
 
-      finish(
-        state,
-        :inclusion,
-        :node_add_status,
-        [status: status, node_id: fields.node_id] ++ Map.to_list(info)
-      )
+          state
+      end
     else
       state
     end
@@ -288,6 +292,43 @@ defmodule Grizzly.Backends.Zwrap.Management do
   end
 
   def handle_event(state, _event, _fields), do: state
+
+  defp inclusion_info(%{
+         node_id: node,
+         properties1: properties,
+         properties2: options,
+         basic_device_class: basic,
+         generic_device_class: generic,
+         specific_device_class: specific,
+         command_class_bytes: classes
+       })
+       when (node == 0 or node in 1..232 or node in 256..4000) and
+              properties in 0..255 and options in 0..255 and basic in 0..255 and
+              generic in 0..255 and specific in 0..255 and is_list(classes) do
+    if valid_classes?(classes, 35) do
+      generic_class = DeviceClasses.decode_generic(generic)
+
+      {:ok,
+       %{
+         listening?: Bitwise.band(properties, 0x80) != 0,
+         basic_device_class: DeviceClasses.decode_basic(basic),
+         generic_device_class: generic_class,
+         specific_device_class: DeviceClasses.decode_specific(generic_class, specific),
+         command_classes:
+           CommandClasses.command_class_list_from_binary(:erlang.list_to_binary(classes))
+       }}
+    else
+      {:error, :invalid_inclusion_event}
+    end
+  end
+
+  defp inclusion_info(_), do: {:error, :invalid_inclusion_event}
+  defp valid_classes?([], _remaining), do: true
+
+  defp valid_classes?([byte | rest], remaining) when byte in 0..255 and remaining > 0,
+    do: valid_classes?(rest, remaining - 1)
+
+  defp valid_classes?(_, _), do: false
 
   defp begin_operation(state, entry, key, function, args \\ []) do
     # Core management callbacks have no opaque context. Do not allow overlapping

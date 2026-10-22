@@ -281,13 +281,72 @@ defmodule Grizzly.Backends.ZwrapTest do
       basic_device_class: 4,
       generic_device_class: 16,
       specific_device_class: 1,
-      command_class_bytes: <<0x25>>
+      command_class_bytes: [0x25]
     })
 
     assert_receive {:grizzly, :report, %Report{command: %{name: :node_add_status} = cmd}}
     assert Command.param!(cmd, :node_id) == 2
     :sys.get_state(Grizzly.InclusionServer)
     assert Grizzly.inclusion_status() == :idle
+  end
+
+  test "terminal inclusion events use byte lists and malformed events retain ownership", %{
+    controller: c
+  } do
+    Grizzly.subscribe(:native_event)
+    assert :ok = Grizzly.Inclusions.add_node()
+
+    base = %{
+      status: :done,
+      node_id: 2,
+      properties1: 0x80,
+      properties2: 0,
+      basic_device_class: 4,
+      generic_device_class: 16,
+      specific_device_class: 1,
+      command_class_bytes: []
+    }
+
+    for bad <- [<<0x25>>, [256], [-1], [[0x25]], [0x25 | :invalid_tail], List.duplicate(1, 36)] do
+      API.emit(c, :inclusion_status, %{base | command_class_bytes: bad})
+
+      assert_receive {:grizzly, :native_event,
+                      %{event: :native_error, fields: %{reason: :invalid_inclusion_event}}}
+
+      assert Map.has_key?(:sys.get_state(Backend).operations, :inclusion)
+      assert Backend.ready?()
+    end
+
+    API.emit(c, :inclusion_status, %{base | status: :security_failed})
+    assert_receive {:grizzly, :report, %Report{command: %{name: :node_add_status} = report}}
+    assert Command.param!(report, :status) == :security_failed
+    assert Command.param!(report, :command_classes)[:non_secure_supported] == []
+    API.emit(c, :inclusion_status, base)
+    :sys.get_state(Backend)
+    refute_receive {:grizzly, :report, %Report{command: %{name: :node_add_status}}}
+    assert Backend.ready?()
+  end
+
+  test "native failure with an empty class list stays a terminal failure" do
+    ref = make_ref()
+    entry = %{pid: self(), ref: ref, command: Commands.create!(:node_add, seq_number: 3)}
+    state = %{operations: %{inclusion: entry}}
+
+    fields = %{
+      status: :failed,
+      node_id: 0,
+      properties1: 0,
+      properties2: 0,
+      basic_device_class: 0,
+      generic_device_class: 0,
+      specific_device_class: 0,
+      command_class_bytes: []
+    }
+
+    assert %{operations: %{}} = Management.handle_event(state, :inclusion_status, fields)
+    assert_receive {:backend_report, ^ref, command}
+    assert Command.param!(command, :status) == :failed
+    assert Command.param!(command, :node_id) == 0
   end
 
   test "abort stops logical inclusion and exclusion without leaving timers", %{controller: c} do
