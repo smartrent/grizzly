@@ -1,0 +1,355 @@
+defmodule Grizzly.NativeInclusionIntegrationTest do
+  use ExUnit.Case, async: false
+
+  alias Grizzly.Backends.Zwrap, as: Backend
+  alias Grizzly.Report
+  alias Grizzly.ZWave.Command
+  alias Grizzly.ZWave.DSK
+
+  @moduletag :zwrap_integration
+  @moduletag timeout: 60_000
+
+  setup %{controller_id: id} = context do
+    core = System.get_env("ZWAVE_CORE_ROOT") || Path.expand("../../zipato-zwave-core", __DIR__)
+    python = System.find_executable("python3") || raise "Python 3 required"
+    http = free_port()
+    serial = free_port()
+    dir = Path.join(System.tmp_dir!(), "grizzly-inclusion-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+
+    # Configure the existing simulator in-process, not a new production port operation.
+    boot = """
+    import sys
+    sys.path.insert(0, sys.argv.pop(1))
+    import fake_zwave_lab as lab
+    node = int(sys.argv.pop(1))
+    lab.BASE_FIXTURE.update(controller_node_id=node, suc_node_id=node, rf_region=9)
+    if sys.argv.pop(1) == 'true':
+        lab.BASE_FIXTURE['nodes'] = [{'node_id': 2, 'type': 'switch_binary',
+            'online': False, 'included': True, 'capability': 64,
+            'command_classes': [32, 37, 132, 114]}]
+    lab.main()
+    """
+
+    lab =
+      Port.open({:spawn_executable, to_charlist(python)}, [
+        {:args,
+         [
+           "-u",
+           "-c",
+           boot,
+           Path.join(core, "scripts"),
+           to_string(id),
+           to_string(context[:mailbox_fixture] || false),
+           "--http-port",
+           to_string(http),
+           "--serial-port",
+           to_string(serial)
+         ]},
+        {:line, 4096},
+        :binary,
+        :exit_status,
+        :stderr_to_stdout
+      ])
+
+    {:os_pid, os_pid} = Port.info(lab, :os_pid)
+
+    on_exit(fn ->
+      if pid = Process.whereis(Grizzly.Supervisor), do: Supervisor.stop(pid)
+      System.cmd("kill", ["-TERM", to_string(os_pid)], stderr_to_stdout: true)
+      File.rm_rf!(dir)
+
+      {:ok, pid} =
+        Grizzly.Supervisor.start_link(
+          Keyword.put(GrizzlyTest.Utils.default_options_args(), :zwrap_options,
+            api: GrizzlyTest.ZwrapAPI,
+            owner: self()
+          )
+        )
+
+      Process.unlink(pid)
+    end)
+
+    assert_receive {^lab, {:data, {:eol, "Fake Z-Wave lab listening on " <> _}}}, 5_000
+    Supervisor.stop(Grizzly.Supervisor)
+
+    {:ok, supervisor} =
+      Grizzly.Supervisor.start_link(
+        Keyword.merge(GrizzlyTest.Utils.default_options_args(),
+          serial_port: "tcp://127.0.0.1:#{serial}",
+          associations_file: Path.join(dir, "associations.etf"),
+          inclusion_handler: self(),
+          zwrap_options: [
+            data_dir: dir,
+            rf_region: :us_lr,
+            node_probe_autostart_block: context[:mailbox_fixture] || false
+          ]
+        )
+      )
+
+    Process.unlink(supervisor)
+    Grizzly.subscribe(:native_event)
+    assert Backend.identity().controller_id == id
+    await_idle(Backend.controller())
+    %{url: "http://127.0.0.1:#{http}", python: python, controller: Backend.controller()}
+  end
+
+  @tag controller_id: 1
+  test "explicit inclusion consumes the real wrapper byte-list event", context do
+    post(context, "/api/network/add", ~s({"type":"switch_binary"}))
+    post(context, "/api/network/learn", ~s({"index":0,"mode":"inclusion"}))
+    assert :ok = Grizzly.Inclusions.add_node(mode: :node_add_any)
+
+    assert_receive {:grizzly, :native_event,
+                    %{
+                      event: :inclusion_status,
+                      fields: %{status: :done, node_id: 2, command_class_bytes: classes}
+                    }},
+                   30_000
+
+    assert is_list(classes)
+
+    assert_receive {:grizzly, :report, %Report{command: %{name: :node_add_status} = command}},
+                   5_000
+
+    assert Command.param!(command, :status) == :done
+    assert :switch_binary in Command.param!(command, :command_classes)[:non_secure_supported]
+    assert Backend.ready?()
+    refute_receive {:grizzly, :report, %Report{command: %{name: :node_add_status}}}
+  end
+
+  @tag controller_id: 7
+  test "autonomous LR completion stays observable without inventing a host request", context do
+    dsk =
+      post(
+        context,
+        "/api/network/add",
+        ~s({"type":"s2_switch_binary","node_id":310,"requested_keys":2})
+      )
+
+    dsk =
+      dsk
+      |> String.split("-")
+      |> Enum.map(&String.to_integer/1)
+      |> Enum.map_join(&Base.encode16(<<&1::16>>))
+      |> Base.decode16!()
+
+    vendor = <<0xFC, 100, :binary.copy(<<0x55>>, 100)::binary>>
+    assert :ok = Zwrap.add_provision(context.controller, dsk, <<0x6D, 1, 2, vendor::binary>>)
+    post(context, "/api/network/learn", ~s({"index":0,"mode":"smartstart"}))
+
+    assert_receive {:grizzly, :native_event,
+                    %{
+                      event: :inclusion_status,
+                      fields: %{status: :done, node_id: 310, command_class_bytes: classes}
+                    }},
+                   35_000
+
+    assert is_list(classes)
+    assert Backend.ready?()
+    assert :sys.get_state(Backend).operations == %{}
+    refute_receive {:grizzly, :report, %Report{command: %{name: :node_add_status}}}
+    assert :ok = Zwrap.get_node_info(context.controller, 310)
+
+    assert_receive {:grizzly, :native_event,
+                    %{
+                      event: :node_info_report,
+                      fields: %{node_id: 310, status: :ok, command_class_bytes: bytes}
+                    }},
+                   5_000
+
+    assert is_binary(bytes)
+    Grizzly.subscribe(:raw_frame)
+    # Native dispatch waits for the actual RD classification, not a host override.
+
+    assert {:ok, %Report{command: %{name: :manufacturer_specific_report}}} =
+             Grizzly.send_command(310, :manufacturer_specific_get, [], timeout: 10_000)
+
+    assert_receive {:grizzly, :raw_frame,
+                    %{
+                      node_id: 310,
+                      destination_node_id: 7,
+                      source_endpoint: 0,
+                      destination_endpoint: 0,
+                      security_scheme: 2,
+                      source_security_flags: flags,
+                      frame: <<0x72, 5, _::binary>>
+                    }},
+                   5_000
+
+    assert Bitwise.band(flags, 0x20) != 0
+    dsk = DSK.new(dsk)
+
+    for report <- [
+          Grizzly.Network.get_node_provisioning(dsk),
+          Grizzly.Network.list_node_provisionings(255)
+        ] do
+      assert {:ok, %Report{command: command}} = report
+      assert Command.param!(command, :dsk) == dsk
+      assert Command.param!(command, :meta_extensions)[:network_status] == {310, :included}
+      assert {:unknown, vendor} in Command.param!(command, :meta_extensions)
+    end
+  end
+
+  @tag controller_id: 7, mailbox_fixture: true
+  test "upstream sleeping queue, deadlines and session holds through the real helper", context do
+    assert :ok =
+             Zwrap.apply_node_interview(context.controller, %{
+               node_id: 2,
+               mode: 4,
+               endpoints: [%{endpoint_id: 0, endpoint_info: <<16, 1, 0x84, 0x72>>}]
+             })
+
+    first =
+      Task.async(fn ->
+        Grizzly.send_command(2, :manufacturer_specific_get, [], timeout: 3_000)
+      end)
+
+    wait_until(fn -> mailbox(context).queued == 1 end)
+    assert wire_count(context, "72 04") == 0
+    wake_device(context)
+    assert {:ok, %Report{command: %{name: :manufacturer_specific_report}}} = Task.await(first)
+    wait_until(fn -> not mailbox(context).awake end, 600)
+    assert wire_count(context, "84 08") == 1
+
+    {:ok, session} =
+      Grizzly.Connection.open(2, mode: :async, unnamed: true, session_commands: [:battery_report])
+
+    post(context, "/api/network/online", ~s({"index":0,"online":false}))
+
+    second =
+      Task.async(fn ->
+        Grizzly.send_command(2, :manufacturer_specific_get, [], timeout: 3_000)
+      end)
+
+    wait_until(fn -> mailbox(context).queued == 1 end)
+    wake_device(context)
+    assert {:ok, %Report{command: %{name: :manufacturer_specific_report}}} = Task.await(second)
+    Process.sleep(3_500)
+    assert mailbox(context).leased
+    assert wire_count(context, "84 08") == 1
+    GenServer.stop(session)
+    wait_until(fn -> not mailbox(context).awake end, 600)
+    assert wire_count(context, "84 08") == 2
+
+    post(context, "/api/network/online", ~s({"index":0,"online":false}))
+
+    assert {:ok, %Report{type: :timeout}} =
+             Grizzly.send_command(2, :manufacturer_specific_get, [], timeout: 250)
+
+    wait_until(fn -> mailbox(context).queued == 0 end)
+    wake_device(context)
+    Process.sleep(350)
+    assert wire_count(context, "72 04") == 2
+
+    assert {:ok, %Report{command: %{name: :manufacturer_specific_report}}} =
+             Grizzly.send_command(2, :manufacturer_specific_get, [], timeout: 3_000)
+  end
+
+  @tag controller_id: 7, mailbox_fixture: true
+  test "maintenance freezes native mailbox admission and preserves cancellation", context do
+    controller = context.controller
+    assert :ok = Zwrap.subscribe(controller)
+
+    assert :ok =
+             Zwrap.apply_node_interview(controller, %{
+               node_id: 2,
+               mode: 4,
+               endpoints: [%{endpoint_id: 0, endpoint_info: <<16, 1, 0x84, 0x72>>}]
+             })
+
+    deadline = System.monotonic_time(:millisecond) + 5_000
+    assert {:ok, token} = Zwrap.mailbox_submit(controller, 2, <<0x72, 4>>, :cancelled, deadline)
+    assert {:ok, %{queued: 1}} = Zwrap.mailbox_status(controller, 2)
+    assert {:ok, lease} = Zwrap.maintenance_acquire(controller)
+    assert :ok = Zwrap.mailbox_release(controller, token)
+    refute_receive {:zwrap, :send_data_appl_complete, %{context: :cancelled}}, 100
+    assert :ok = Zwrap.maintenance_release(controller, lease, false)
+
+    assert_receive {:zwrap, :send_data_appl_complete,
+                    %{context: :cancelled, status: :mailbox_cancelled}},
+                   2_000
+
+    wait_until(fn -> mailbox(context).queued == 0 end)
+    wake_device(context)
+    Process.sleep(350)
+    assert wire_count(context, "72 04") == 0
+  end
+
+  defp mailbox(context) do
+    {:ok, status} = Zwrap.mailbox_status(context.controller, 2)
+    status
+  end
+
+  defp wake_device(context) do
+    post(context, "/api/network/online", ~s({"index":0,"online":true}))
+    post(context, "/api/network/report", ~s({"index":0,"payload":"8407"}))
+  end
+
+  defp wire_count(context, payload) do
+    script = """
+    import json, sys, urllib.request
+    with urllib.request.urlopen(sys.argv[1], timeout=5) as response:
+      events = json.load(response)
+    print(sum(e['direction'] == 'controller->node' and e['dst'] == '2' and
+              e['payload'] == sys.argv[2] for e in events))
+    """
+
+    {output, 0} =
+      System.cmd(
+        context.python,
+        ["-c", script, context.url <> "/api/logs/zwave", payload],
+        stderr_to_stdout: true
+      )
+
+    String.to_integer(String.trim(output))
+  end
+
+  defp wait_until(fun, tries \\ 100)
+  defp wait_until(_, 0), do: flunk("native mailbox did not progress")
+
+  defp wait_until(fun, tries) do
+    unless fun.() do
+      Process.sleep(10)
+      wait_until(fun, tries - 1)
+    end
+  end
+
+  defp post(context, path, body) do
+    script = """
+    import json, sys, urllib.request
+    req = urllib.request.Request(sys.argv[1], data=sys.argv[2].encode(),
+      headers={'Content-Type':'application/json'})
+    with urllib.request.urlopen(req, timeout=5) as response:
+      value = json.load(response)
+    assert value['ok'], value
+    print(value.get('device', {}).get('dsk', ''))
+    """
+
+    {output, 0} =
+      System.cmd(context.python, ["-c", script, context.url <> path, body],
+        stderr_to_stdout: true
+      )
+
+    String.trim(output)
+  end
+
+  defp await_idle(controller, tries \\ 300)
+  defp await_idle(_controller, 0), do: flunk("native initialization did not drain")
+
+  defp await_idle(controller, tries) do
+    if Zwrap.control(controller, :idle) == {:ok, <<1>>} do
+      :ok
+    else
+      Process.sleep(20)
+      await_idle(controller, tries - 1)
+    end
+  end
+
+  defp free_port() do
+    {:ok, socket} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(socket)
+    :gen_tcp.close(socket)
+    port
+  end
+end

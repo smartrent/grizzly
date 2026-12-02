@@ -15,4 +15,6 @@ defmodule Grizzly.Requests.Handlers.AckResponse do
 
   @impl Grizzly.Requests.Handler
   def handle_command(_, state), do: {:continue, state}
+  @impl Grizzly.Requests.Handler
+  def matches_command?(_, _), do: false
 end

@@ -13,5 +13,8 @@ defmodule Grizzly.Requests.Handler do
 
   @callback handle_command(incoming_command :: Command.t(), state :: any()) :: handle_response()
 
-  @optional_callbacks handle_command: 2
+  @doc "Native RX correlation, independent of whether handling changes state."
+  @callback matches_command?(incoming_command :: Command.t(), state :: any()) :: boolean()
+
+  @optional_callbacks handle_command: 2, matches_command?: 2
 end

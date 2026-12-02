@@ -97,6 +97,10 @@ defmodule Grizzly.UnsolicitedServer.ResponseHandler do
     end
   end
 
+  @doc false
+  def local_application_actions(node_id, command, opts \\ []),
+    do: handle_command(node_id, command, opts)
+
   defp handle_keep_alive(cmd) do
     case Command.param!(cmd, :ack_flag) do
       :ack_request ->

@@ -46,6 +46,12 @@ defmodule Grizzly.Requests.Handlers.SupervisionReport do
 
   def handle_command(_command, state), do: {:continue, state}
 
+  @impl Grizzly.Requests.Handler
+  def matches_command?(%Command{name: :supervision_report} = command, state),
+    do: Command.param!(command, :session_id) == state.session_id
+
+  def matches_command?(_, _), do: false
+
   defp maybe_notify_waiter(command, %{waiter: {waiter_pid, _}, status_updates?: true} = state)
        when is_pid(waiter_pid) do
     send(

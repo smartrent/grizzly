@@ -27,12 +27,15 @@ defmodule Grizzly.Requests.Handlers.AggregateReport do
 
   @impl Grizzly.Requests.Handler
   def handle_command(command, state) do
-    if command.name == state.complete_report do
+    if matches_command?(command, state) do
       do_handle_command(command, state)
     else
       {:continue, state}
     end
   end
+
+  @impl Grizzly.Requests.Handler
+  def matches_command?(command, state), do: command.name == state.complete_report
 
   defp aggregate(command, state) do
     %{aggregate_param: aggregate_param, aggregates: aggregates} = state

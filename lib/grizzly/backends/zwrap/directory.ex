@@ -107,6 +107,7 @@ defmodule Grizzly.Backends.Zwrap.Directory do
 
       active = %{
         ref: ref,
+        mode: mode,
         pid: pid,
         from: from,
         worker_monitor: worker_monitor,

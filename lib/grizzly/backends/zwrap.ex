@@ -9,12 +9,11 @@ defmodule Grizzly.Backends.Zwrap do
   use GenServer
 
   alias Grizzly.Backends.Zwrap.Connection, as: NativeConnection
+  alias Grizzly.Backends.Zwrap.Deadline
   alias Grizzly.Backends.Zwrap.Directory
-  alias Grizzly.Backends.Zwrap.Mailbox
   alias Grizzly.Backends.Zwrap.Management
+  alias Grizzly.Backends.Zwrap.Receiver
   alias Grizzly.Backends.Zwrap.Statistics
-  alias Grizzly.Report
-  alias Grizzly.UnsolicitedServer.ResponseHandler
   alias Grizzly.ZWave
 
   require Grizzly.NodeId
@@ -47,32 +46,32 @@ defmodule Grizzly.Backends.Zwrap do
 
   @doc false
   def submit(node_id, command, ref, attempt, opts) do
-    GenServer.call(__MODULE__, {:submit, node_id, command, ref, attempt, opts}, 30_000)
+    GenServer.call(
+      __MODULE__,
+      {:submit, node_id, command, ref, attempt, Deadline.ensure(opts)},
+      30_000
+    )
   catch
     :exit, _ -> {:error, :backend_down}
   end
 
   @doc false
-  def submit_for(owner, node, command, ref, attempt, opts) do
-    GenServer.call(__MODULE__, {:submit_for, owner, node, command, ref, attempt, opts}, 30_000)
-  end
+  def renew_session(), do: GenServer.call(__MODULE__, :renew_session)
 
   @doc false
-  def finish_wake(node), do: GenServer.call(__MODULE__, {:finish_wake, node})
+  def release_session(pid), do: GenServer.cast(__MODULE__, {:release_session, pid})
 
   @doc false
   def release(pid, ref), do: GenServer.cast(__MODULE__, {:release, pid, ref})
 
   @doc false
-  def route_command(node_id, command, candidates, endpoint) do
-    GenServer.cast(__MODULE__, {:route, node_id, command, candidates, endpoint})
-  end
+  def receive_snapshot(), do: GenServer.call(__MODULE__, :receive_snapshot)
 
   @doc false
   def children(options) do
     [
       Statistics,
-      Mailbox,
+      Receiver,
       {__MODULE__, options},
       %{id: Directory, start: {__MODULE__, :start_directory, []}}
     ]
@@ -159,6 +158,13 @@ defmodule Grizzly.Backends.Zwrap do
   @impl GenServer
   def init(options) do
     {api, opts} = Keyword.pop(options.zwrap_options, :api, Zwrap)
+
+    if Keyword.get(opts, :mailbox_options, []) != [] do
+      raise ArgumentError,
+            "mailbox_options are no longer supported; the native core owns mailbox policy"
+    end
+
+    opts = Keyword.delete(opts, :mailbox_options)
     opts = Keyword.put_new(opts, :serial_port, options.serial_port)
     opts = initialization_options(options, opts)
 
@@ -170,7 +176,7 @@ defmodule Grizzly.Backends.Zwrap do
            {:ok, controller} <- api.start_link(opts),
            :ok <- api.subscribe(controller),
            {:ok,
-            <<2, controller_id::16, max_payload::16, home_id::binary-size(4), _operations::32>>} <-
+            <<4, controller_id::16, max_payload::16, home_id::binary-size(4), _operations::32>>} <-
              api.control(controller, :capabilities, []) do
         Grizzly.Events.broadcast_event(:ready, true)
 
@@ -186,7 +192,9 @@ defmodule Grizzly.Backends.Zwrap do
            home_id: home_id,
            path: path,
            fault: nil,
-           sessions: %{}
+           sessions: %{},
+           receiver: Process.whereis(Receiver),
+           receive_pending: MapSet.new()
          }}
       else
         true -> {:stop, :directory_recovery_required}
@@ -204,12 +212,15 @@ defmodule Grizzly.Backends.Zwrap do
   def handle_call(:identity, _from, state),
     do: {:reply, Map.take(state, [:controller_id, :max_payload, :home_id]), state}
 
+  def handle_call(:receive_snapshot, _from, state),
+    do: {:reply, Map.take(state, [:api, :controller, :controller_id, :pending, :sessions]), state}
+
   def handle_call(:directory_options, _from, state),
     do: {:reply, [path: state.path, api: state.api, controller: &__MODULE__.controller/0], state}
 
   def handle_call(:home_id, _from, state) do
     case state.api.control(state.controller, :capabilities, []) do
-      {:ok, <<2, id::16, max::16, home::binary-size(4), _ops::32>>} ->
+      {:ok, <<4, id::16, max::16, home::binary-size(4), _ops::32>>} ->
         {:reply, Base.encode16(home),
          %{state | controller_id: id, max_payload: max, home_id: home}}
 
@@ -243,26 +254,33 @@ defmodule Grizzly.Backends.Zwrap do
   def handle_call(:controller, _from, state), do: {:reply, state.controller, state}
 
   def handle_call({:session, node, endpoint, commands}, {pid, _}, state) do
-    state = monitor_client(state, pid)
-    session = %{node: node, endpoint: endpoint, commands: commands}
-    {:reply, :ok, put_in(state.sessions[pid], session)}
+    case state.api.mailbox_hold(state.controller, node, 0) do
+      {:ok, lease} ->
+        state = monitor_client(state, pid)
+        session = %{node: node, endpoint: endpoint, commands: commands, lease: lease}
+        {:reply, :ok, put_in(state.sessions[pid], session)}
+
+      error ->
+        {:reply, error, state}
+    end
   end
 
-  def handle_call({:finish_wake, node}, _from, state) do
-    result =
-      with {:ok, <<1>>} <- state.api.control(state.controller, :idle, []) do
-        state.api.send_data_appl(state.controller, node, <<0x84, 0x08>>, nil)
-      else
-        _ -> {:error, :busy}
-      end
+  def handle_call(:renew_session, {pid, _}, state) do
+    case state.sessions[pid] do
+      nil ->
+        {:reply, :ok, state}
 
-    {:reply, result, state}
+      session ->
+        # The native ID is incarnation-scoped. Do not acquire a new lease
+        # on behalf of a session invalidated by node removal or reset.
+        case state.api.mailbox_hold(state.controller, session.node, session.lease) do
+          {:ok, lease} -> {:reply, :ok, put_in(state.sessions[pid].lease, lease)}
+          error -> {:reply, error, state}
+        end
+    end
   end
 
   def handle_call({:submit, node_id, command, ref, attempt, opts}, {pid, _}, state),
-    do: submit_entry(pid, node_id, command, ref, attempt, opts, state)
-
-  def handle_call({:submit_for, pid, node_id, command, ref, attempt, opts}, _from, state),
     do: submit_entry(pid, node_id, command, ref, attempt, opts, state)
 
   defp submit_entry(pid, node_id, command, ref, attempt, opts, state) do
@@ -272,11 +290,17 @@ defmodule Grizzly.Backends.Zwrap do
       attempt: attempt,
       node_id: node_id,
       endpoint: Keyword.get(opts, :destination, 0),
-      command: command
+      command: command,
+      deadline_at: opts[:deadline_at],
+      native_token: nil,
+      admitted_sequence: nil
     }
 
     result =
       cond do
+        Deadline.expired?(opts) ->
+          {:error, :deadline_expired}
+
         not is_nil(state.fault) ->
           {:error, :backend_fault}
 
@@ -293,34 +317,74 @@ defmodule Grizzly.Backends.Zwrap do
           {:error, :unsupported_backend_command}
 
         true ->
+          # A logical retry gives up its old application lane. Native ownership
+          # of any accepted transmission remains until its real callback.
+          for previous <- state.pending,
+              previous.pid == pid and previous.ref == ref,
+              do: release_native(state, previous)
+
           send_application(state, entry)
       end
 
     case result do
+      {:ok, state, token} ->
+        register_entry(state, %{entry | native_token: token})
+
       {:ok, state} ->
-        state = monitor_client(state, pid)
-        # Retain the registration until the request handler completes, not just
-        # until TX completion: GET, aggregate and Supervision handlers need RX.
-        pending = Enum.reject(state.pending, &(&1.pid == pid and &1.ref == ref))
-        {:reply, :ok, %{state | pending: pending ++ [entry]}}
+        register_entry(state, entry)
 
       {:error, _} = error ->
         {:reply, error, state}
     end
   end
 
+  defp register_entry(state, entry) do
+    state = monitor_client(state, entry.pid)
+    pending = Enum.reject(state.pending, &(&1.pid == entry.pid and &1.ref == entry.ref))
+    {:reply, :ok, %{state | pending: pending ++ [entry]}}
+  end
+
   @impl GenServer
+  def handle_cast({:release_session, pid}, state),
+    do: {:noreply, release_session_entry(state, pid)}
+
   def handle_cast({:release, pid, ref}, state) do
     state = release_request(state, pid, ref)
     {:noreply, state}
   end
 
-  def handle_cast({:route, node_id, command, candidates, endpoint}, state) do
-    route(node_id, command, candidates, endpoint, state)
-    {:noreply, state}
-  end
+  def handle_cast({:receive_done, ref}, state),
+    do: {:noreply, %{state | receive_pending: MapSet.delete(state.receive_pending, ref)}}
+
+  def handle_cast({:receiver_started, pid}, state),
+    do: {:noreply, %{state | receiver: pid, receive_pending: MapSet.new()}}
 
   @impl GenServer
+  def handle_info({:zwrap, :mailbox_admitted, %{context: {pid, ref, attempt}} = fields}, state) do
+    pending =
+      Enum.map(state.pending, fn entry ->
+        if entry.pid == pid and entry.ref == ref and entry.attempt == attempt,
+          do: %{entry | admitted_sequence: fields[:observed_sequence]},
+          else: entry
+      end)
+
+    {:noreply, %{state | pending: pending}}
+  end
+
+  def handle_info(
+        {:zwrap, :mailbox_retired, %{context: {pid, ref, attempt}, reason: reason}},
+        state
+      ) do
+    case Enum.find(state.pending, &(&1.pid == pid and &1.ref == ref and &1.attempt == attempt)) do
+      nil ->
+        {:noreply, state}
+
+      entry ->
+        notify_non_tx(entry, reason)
+        {:noreply, release_request(state, pid, ref)}
+    end
+  end
+
   def handle_info(
         {:zwrap, :send_data_appl_complete, %{context: {pid, ref, attempt}} = fields},
         state
@@ -329,13 +393,19 @@ defmodule Grizzly.Backends.Zwrap do
       entry =
         Enum.find(state.pending, &(&1.pid == pid and &1.ref == ref and &1.attempt == attempt))
 
-      kind = if fields.status in [:ok, :verified], do: :tx_success, else: :tx_failure
-      Statistics.record(entry.node_id, kind, fields[:tx_report])
+      case fields.status do
+        status when status in [:mailbox_expired, :mailbox_cancelled] ->
+          notify_non_tx(entry, status)
 
-      if fields.status in [:ok, :verified] do
-        send(pid, {:backend_ack, ref, attempt, fields[:tx_report]})
-      else
-        send(pid, {:backend_failure, ref, attempt, fields.status})
+        status ->
+          kind = if status in [:ok, :verified], do: :tx_success, else: :tx_failure
+          Statistics.record(entry.node_id, kind, fields[:tx_report])
+
+          if status in [:ok, :verified] do
+            send(pid, {:backend_ack, ref, attempt, fields[:tx_report]})
+          else
+            send(pid, {:backend_failure, ref, attempt, status})
+          end
       end
     end
 
@@ -343,27 +413,21 @@ defmodule Grizzly.Backends.Zwrap do
   end
 
   def handle_info({:zwrap, :unsolicited_frame_received, fields}, state) do
+    fields = Map.put(fields, :received_at, System.monotonic_time(:millisecond))
     Grizzly.Trace.log(fields.node_id, :grizzly, fields.frame)
     Grizzly.Events.broadcast_event(:raw_frame, fields)
     Statistics.record(fields.node_id, :rx)
 
-    case decode_frame(fields.frame) do
-      {:ok, command} ->
-        if command.name == :wake_up_notification,
-          do: Mailbox.wake(fields.node_id)
-
-        candidates =
-          Enum.filter(
-            state.pending,
-            &(&1.node_id == fields.node_id and
-                &1.endpoint == Map.get(fields, :source_endpoint, 0))
-          )
-
-        route(fields.node_id, command, candidates, Map.get(fields, :source_endpoint, 0), state)
-
-      {:error, _} ->
-        Logger.warning("[Grizzly.Zwrap] Ignoring undecodable application frame")
-    end
+    state =
+      if MapSet.size(state.receive_pending) < 128 and is_pid(state.receiver) and
+           Process.alive?(state.receiver) do
+        ref = make_ref()
+        GenServer.cast(state.receiver, {:frame, self(), state.controller, ref, fields})
+        %{state | receive_pending: MapSet.put(state.receive_pending, ref)}
+      else
+        Grizzly.Events.broadcast_event(:native_event, %{event: :receive_dropped, reason: :busy})
+        state
+      end
 
     {:noreply, state}
   end
@@ -390,6 +454,7 @@ defmodule Grizzly.Backends.Zwrap do
     if state.monitors[pid] == monitor do
       refs = state.pending |> Enum.filter(&(&1.pid == pid)) |> Enum.map(& &1.ref)
       state = Enum.reduce(refs, state, &release_request(&2, pid, &1))
+      state = release_session_entry(state, pid)
 
       {:noreply,
        %{
@@ -427,13 +492,8 @@ defmodule Grizzly.Backends.Zwrap do
 
         Grizzly.Trace.log(:grizzly, entry.node_id, payload)
 
-        case state.api.send_data_appl(
-               state.controller,
-               entry.node_id,
-               payload,
-               {entry.pid, entry.ref, entry.attempt}
-             ) do
-          :ok -> {:ok, state}
+        case admission(entry) do
+          :ok -> send_native(state, entry, payload)
           error -> error
         end
     end
@@ -442,10 +502,47 @@ defmodule Grizzly.Backends.Zwrap do
       {:error, :invalid_backend_argument}
   end
 
-  defp decode_frame(frame) do
-    ZWave.from_binary(frame)
-  rescue
-    _error -> {:error, :invalid_frame}
+  defp admission(entry) do
+    if System.monotonic_time(:millisecond) >= entry.deadline_at,
+      do: {:error, :deadline_expired},
+      else: :ok
+  end
+
+  defp send_native(state, entry, payload) do
+    case state.api.mailbox_submit(
+           state.controller,
+           entry.node_id,
+           payload,
+           {entry.pid, entry.ref, entry.attempt},
+           entry.deadline_at
+         ) do
+      {:ok, token} -> {:ok, state, token}
+      error -> error
+    end
+  end
+
+  defp notify_non_tx(entry, :mailbox_expired),
+    do: send(entry.pid, {:backend_failure, entry.ref, entry.attempt, :mailbox_expired})
+
+  defp notify_non_tx(entry, :mailbox_cancelled),
+    do: send(entry.pid, {:backend_failure, entry.ref, entry.attempt, :mailbox_cancelled})
+
+  defp release_native(_state, %{native_token: nil}), do: :ok
+
+  defp release_native(state, entry) do
+    # Losing the ownership channel must retire the helper, not orphan a lane.
+    :ok = state.api.mailbox_release(state.controller, entry.native_token)
+  end
+
+  defp release_session_entry(state, pid) do
+    case Map.pop(state.sessions, pid) do
+      {nil, _} ->
+        state
+
+      {session, sessions} ->
+        :ok = state.api.mailbox_release_lease(state.controller, session.lease)
+        %{state | sessions: sessions}
+    end
   end
 
   defp monitor_client(state, pid) do
@@ -455,7 +552,8 @@ defmodule Grizzly.Backends.Zwrap do
   end
 
   defp release_request(state, pid, ref) do
-    pending = Enum.reject(state.pending, &(&1.pid == pid and &1.ref == ref))
+    {removed, pending} = Enum.split_with(state.pending, &(&1.pid == pid and &1.ref == ref))
+    Enum.each(removed, &release_native(state, &1))
 
     # Keep context-free native operations reserved after caller timeout/death.
     # Only their actual callback may free the slot; otherwise a late callback
@@ -475,46 +573,4 @@ defmodule Grizzly.Backends.Zwrap do
       end
     end
   end
-
-  defp route(node_id, command, [entry | rest], endpoint, state) do
-    if Process.alive?(entry.pid) do
-      send(entry.pid, {:backend_command, entry.ref, node_id, command, rest, endpoint})
-    else
-      route(node_id, command, rest, endpoint, state)
-    end
-  end
-
-  defp route(node_id, command, [], endpoint, state) do
-    for {pid, session} <- state.sessions,
-        session.node == node_id and session.endpoint == endpoint and
-          command.name in session.commands do
-      send(pid, {:backend_session, command})
-    end
-
-    # Response actions may call back into the backend, so execute them outside
-    # its mailbox (e.g. Supervision replies and association/version requests).
-    Task.Supervisor.start_child(Grizzly.TaskSupervisor, fn ->
-      case ResponseHandler.handle_application_command(node_id, command) do
-        actions when is_list(actions) -> Enum.each(actions, &run_action(node_id, &1, endpoint))
-        _ -> :ok
-      end
-    end)
-  end
-
-  defp run_action(node_id, {:notify, command}, _endpoint) do
-    Grizzly.Events.broadcast_report(Report.unsolicited(node_id, command))
-  end
-
-  defp run_action(node_id, {:send, command}, endpoint) do
-    # A reply doesn't need another request handler; still send raw CC bytes.
-    controller = controller()
-    api = Grizzly.options().zwrap_options[:api] || Zwrap
-    payload = ZWave.to_binary(command)
-    payload = if endpoint == 0, do: payload, else: <<0x60, 0x0D, 0, endpoint, payload::binary>>
-    Grizzly.Trace.log(:grizzly, node_id, payload)
-    api.send_data_appl(controller, node_id, payload, nil)
-  end
-
-  defp run_action(_node_id, {:forward_to_controller, _command}, _endpoint), do: :ok
-  defp run_action(_node_id, _action, _endpoint), do: :ok
 end

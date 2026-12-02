@@ -19,7 +19,7 @@ defmodule Grizzly.Backends.ZwrapIntegrationTest do
     } do
       core =
         System.get_env("ZWAVE_CORE_ROOT") ||
-          Path.expand("../../zipato-zwave-core-parity", __DIR__)
+          Path.expand("../../zipato-zwave-core", __DIR__)
 
       fake_root = Path.join(core, "tests/integration/fake_ncp")
       python = System.find_executable("python3") || raise "Python 3 required"
@@ -39,6 +39,13 @@ defmodule Grizzly.Backends.ZwrapIntegrationTest do
         Regex.replace(~r/"(controller_node_id|suc_node_id)"\s*:\s*1/, fixture, fn match, _key ->
           String.replace_suffix(match, "1", to_string(controller_id))
         end)
+
+      fixture =
+        String.replace(
+          fixture,
+          ~s("node_id": 2,),
+          ~s("node_id": 2, "raw_responses":{"600d00037204":"600d03008f0102087205010f00010002076c010303800337"},)
+        )
 
       File.write!(fixture_path, fixture)
       on_exit(fn -> File.rm(fixture_path) end)
@@ -106,6 +113,7 @@ defmodule Grizzly.Backends.ZwrapIntegrationTest do
       assert :ok =
                api.apply_node_interview(controller, %{
                  node_id: 2,
+                 mode: 2,
                  endpoints: [%{endpoint_id: 0, endpoint_info: <<16, 1, 0x20, 0x25, 0x72, 0x86>>}]
                })
 
@@ -154,6 +162,48 @@ defmodule Grizzly.Backends.ZwrapIntegrationTest do
                  [command_class: :switch_binary],
                  timeout: 10_000
                )
+
+      Grizzly.subscribe(:raw_frame)
+      Grizzly.subscribe(:battery_report)
+
+      assert {:ok, %Report{command: %{name: :manufacturer_specific_report}}} =
+               Grizzly.send_command(2, :manufacturer_specific_get, [],
+                 destination: 3,
+                 timeout: 10_000
+               )
+
+      assert_receive {:grizzly, :raw_frame,
+                      %{
+                        node_id: 2,
+                        destination_node_id: ^controller_id,
+                        source_endpoint: 3,
+                        destination_endpoint: 0,
+                        security_scheme: 255,
+                        source_security_flags: 0,
+                        rx_flags: 0,
+                        frame: <<0x8F, 1, _::binary>>
+                      }},
+                     5_000
+
+      assert_receive {:grizzly, :report,
+                      %Report{type: :unsolicited, command: %{name: :battery_report}}},
+                     5_000
+
+      assert_receive {:grizzly, :native_event,
+                      %{
+                        event: :tx_observation,
+                        fields: %{
+                          source_node_id: ^controller_id,
+                          node_id: 2,
+                          source_endpoint: 0,
+                          destination_endpoint: 3,
+                          requested_security_scheme: 255,
+                          frame_length: 5,
+                          stage: :completed,
+                          status: :ok
+                        }
+                      }},
+                     5_000
 
       directory = Grizzly.Backends.Zwrap.Directory
       assert {:ok, %{id: 2}} = directory.get_node(2)

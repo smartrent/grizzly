@@ -23,15 +23,18 @@ defmodule Grizzly.Requests.Handlers.WaitReport do
 
   @impl Grizzly.Requests.Handler
   def handle_command(command, state) do
-    expected? =
-      not is_nil(command) and command.name == state.complete_report and
-        report_matches_get?(state.get_command, command)
-
-    if state.complete_report == :any or expected? do
+    if matches_command?(command, state) do
       {:complete, command}
     else
       {:continue, state}
     end
+  end
+
+  @impl Grizzly.Requests.Handler
+  def matches_command?(command, state) do
+    state.complete_report == :any or
+      (not is_nil(command) and command.name == state.complete_report and
+         report_matches_get?(state.get_command, command))
   end
 
   defp report_matches_get?(get, report) do

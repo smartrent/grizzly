@@ -4,6 +4,7 @@ defmodule Grizzly.Backends.ZwrapTest do
   alias Grizzly.Backends.Zwrap, as: Backend
   alias Grizzly.Backends.Zwrap.Management
   alias Grizzly.Connections.AsyncConnection
+  alias Grizzly.Connections.SyncConnection
   alias Grizzly.Report
   alias Grizzly.ZWave.Command
   alias Grizzly.ZWave.Commands
@@ -66,7 +67,7 @@ defmodule Grizzly.Backends.ZwrapTest do
         Grizzly.send_command(2, :switch_binary_set, [target_value: :on], transmission_stats: true)
       end)
 
-    assert_receive {:native_call, :send_data_appl, [2, <<0x25, 1, _::binary>>, context]}
+    assert_receive {:native_call, :mailbox_submit, [2, <<0x25, 1, _::binary>>, context, _]}
 
     API.emit(c, :send_data_appl_complete, %{
       context: context,
@@ -137,7 +138,7 @@ defmodule Grizzly.Backends.ZwrapTest do
 
   test "GET waits for decoded report rather than completing on TX ACK", %{controller: c} do
     task = Task.async(fn -> Grizzly.send_command(2, :switch_binary_get) end)
-    assert_receive {:native_call, :send_data_appl, [2, <<0x25, 2>>, context]}
+    assert_receive {:native_call, :mailbox_submit, [2, <<0x25, 2>>, context, _]}
     API.emit(c, :send_data_appl_complete, %{context: context, status: :verified})
     assert Task.yield(task, 20) == nil
     frame(c, 2, <<0x25, 3, 0xFF>>)
@@ -153,9 +154,9 @@ defmodule Grizzly.Backends.ZwrapTest do
         Grizzly.send_command(2, :switch_binary_set, [target_value: :off], retries: 1)
       end)
 
-    assert_receive {:native_call, :send_data_appl, [2, _, first]}
+    assert_receive {:native_call, :mailbox_submit, [2, _, first, _]}
     API.emit(c, :send_data_appl_complete, %{context: first, status: :no_ack})
-    assert_receive {:native_call, :send_data_appl, [2, _, second]}
+    assert_receive {:native_call, :mailbox_submit, [2, _, second, _]}
     assert first != second
     API.emit(c, :send_data_appl_complete, %{context: first, status: :ok})
     assert Task.yield(task, 20) == nil
@@ -167,9 +168,16 @@ defmodule Grizzly.Backends.ZwrapTest do
     API.result(c, {:error, :queue_full})
     assert {:error, :queue_full} = Grizzly.send_command(2, :switch_binary_get)
     API.result(c, :ok)
+    assert_receive {:native_call, :mailbox_submit, _}
 
     assert {:ok, %Report{type: :timeout}} =
              Grizzly.send_command(2, :switch_binary_get, [], timeout: 10)
+
+    assert_receive {:native_call, :mailbox_submit, [2, _, old_context, _]}
+    assert_receive {:native_call, :mailbox_release, [_token]}
+    # Logical timeout is not RF cancellation. Only the genuine late callback
+    # releases the slot for another request of this node/class.
+    API.emit(c, :send_data_appl_complete, %{context: old_context, status: :ok})
 
     # Force the mailbox-first ordering without depending on scheduler timing.
     assert {:ok, %Report{command_ref: ref}} =
@@ -179,23 +187,142 @@ defmodule Grizzly.Backends.ZwrapTest do
                timeout: 2_000
              )
 
-    assert_receive {:native_call, :send_data_appl, [2, _, {connection, ^ref, attempt}]}
+    assert_receive {:native_call, :mailbox_submit, [2, _, {connection, ^ref, attempt}, _]}
     send(connection, {:backend_failure, ref, make_ref(), :mailbox_expired})
     assert AsyncConnection.request_alive?(connection, ref)
     send(connection, {:backend_failure, ref, attempt, :mailbox_expired})
     assert_receive {:grizzly, :report, %Report{command_ref: ^ref, type: :timeout}}
     refute AsyncConnection.request_alive?(connection, ref)
-    refute_receive {:native_call, :send_data_appl, [2, _, {^connection, ^ref, _}]}
+    refute_receive {:native_call, :mailbox_submit, [2, _, {^connection, ^ref, _}, _]}
     send(connection, {:backend_failure, ref, attempt, :mailbox_expired})
     refute_receive {:grizzly, :report, %Report{command_ref: ^ref}}
     assert Backend.ready?()
+  end
+
+  test "initial sync and async dispatch queue time counts against timeout" do
+    for mode <- [:sync, :async] do
+      {:ok, conn} = Grizzly.Connection.open(2, mode: mode, unnamed: true, owner: self())
+      :ok = :sys.suspend(conn)
+      command = Commands.create!(:switch_binary_set, target_value: :on)
+
+      task =
+        Task.async(fn ->
+          if mode == :sync,
+            do: SyncConnection.send_command(conn, command, timeout: 30),
+            else: async_timeout(conn, command)
+        end)
+
+      wait_submission(conn)
+      Process.sleep(60)
+      :ok = :sys.resume(conn)
+
+      if mode == :sync do
+        assert {:ok, %Report{type: :timeout}} = Task.await(task)
+      else
+        assert {ref, %Report{command_ref: ref, type: :timeout}} = Task.await(task)
+      end
+
+      refute_receive {:native_call, :mailbox_submit, [2, _, _, _]}
+      GenServer.stop(conn)
+    end
+  end
+
+  test "last transport admission rechecks deadlines for RF and local management" do
+    for name <- [:switch_binary_set, :default_set] do
+      :ok = :sys.suspend(Backend)
+
+      task =
+        Task.async(fn ->
+          case name do
+            :switch_binary_set -> Grizzly.send_command(2, name, [target_value: :on], timeout: 30)
+            :default_set -> Grizzly.send_command(:gateway, name, [seq_number: 1], timeout: 30)
+          end
+        end)
+
+      wait_submission(Backend)
+      Process.sleep(60)
+      :ok = :sys.resume(Backend)
+      assert {:ok, %Report{type: :timeout}} = Task.await(task)
+      refute_receive {:native_call, :mailbox_submit, _}
+      refute_receive {:native_call, :set_default, _}
+      assert :sys.get_state(Backend).operations == %{}
+    end
+  end
+
+  test "zero budget and retries after deadline do not admit another attempt", %{controller: c} do
+    assert {:ok, %Report{type: :timeout}} =
+             Grizzly.send_command(2, :switch_binary_get, [], timeout: 0)
+
+    refute_receive {:native_call, :mailbox_submit, _}
+
+    task =
+      Task.async(fn ->
+        Grizzly.send_command(2, :switch_binary_get, [], timeout: 100, retries: 1)
+      end)
+
+    assert_receive {:native_call, :mailbox_submit, [2, _, {conn, ref, _} = context, _]}
+    :ok = :sys.suspend(conn)
+    API.emit(c, :send_data_appl_complete, %{context: context, status: :no_ack})
+    :sys.get_state(Backend)
+    Process.sleep(120)
+    :ok = :sys.resume(conn)
+    assert {:ok, %Report{type: :timeout, command_ref: ^ref}} = Task.await(task)
+    refute_receive {:native_call, :mailbox_submit, _}
+  end
+
+  test "retries preserve budget and stale timer generations cannot complete fresh work", %{
+    controller: c
+  } do
+    task =
+      Task.async(fn ->
+        Grizzly.send_command(2, :switch_binary_get, [], timeout: 2_000, retries: 1)
+      end)
+
+    assert_receive {:native_call, :mailbox_submit, [2, _, {conn, ref, _} = first, _]}
+    deadline = :sys.get_state(conn).requests[ref].opts[:deadline_at]
+    API.emit(c, :send_data_appl_complete, %{context: first, status: :no_ack})
+    assert_receive {:native_call, :mailbox_submit, [2, _, {^conn, ^ref, _} = second, _]}
+    assert second != first
+    assert :sys.get_state(conn).requests[ref].opts[:deadline_at] == deadline
+    send(conn, {:timeout, ref, deadline - 1})
+    assert AsyncConnection.request_alive?(conn, ref)
+    API.emit(c, :send_data_appl_complete, %{context: second, status: :ok})
+    frame(c, 2, <<0x25, 3, 0xFF>>)
+    assert {:ok, %Report{type: :command}} = Task.await(task)
+    send(conn, {:timeout, ref, deadline})
+    refute_receive {:grizzly, :report, %Report{command_ref: ^ref}}
+  end
+
+  defp async_timeout(conn, command) do
+    {:ok, ref} = AsyncConnection.send_command(conn, command, timeout: 30)
+
+    receive do
+      {:grizzly, :report, report} -> {ref, report}
+    after
+      1_000 -> flunk("missing async timeout")
+    end
+  end
+
+  defp wait_submission(server, attempts \\ 1_000)
+  defp wait_submission(_server, 0), do: flunk("request did not reach suspended process")
+
+  defp wait_submission(server, attempts) do
+    pid = GenServer.whereis(server)
+    {:messages, messages} = Process.info(pid, :messages)
+
+    if Enum.any?(messages, &match?({:"$gen_call", _, _}, &1)) do
+      :ok
+    else
+      Process.sleep(1)
+      wait_submission(server, attempts - 1)
+    end
   end
 
   test "async references support cancellation", %{controller: c} do
     assert {:ok, %Report{command_ref: ref}} =
              Grizzly.send_command(2, :switch_binary_get, [], mode: :async)
 
-    assert_receive {:native_call, :send_data_appl, [2, _, context]}
+    assert_receive {:native_call, :mailbox_submit, [2, _, context, _]}
     assert AsyncConnection.request_alive?(2, ref)
     assert :ok = AsyncConnection.stop_command(2, ref)
     refute AsyncConnection.request_alive?(2, ref)
@@ -205,12 +332,12 @@ defmodule Grizzly.Backends.ZwrapTest do
 
   test "concurrent sync and async requests receive a matching report only once", %{controller: c} do
     sync = Task.async(fn -> Grizzly.send_command(2, :battery_get) end)
-    assert_receive {:native_call, :send_data_appl, [2, _, _]}
+    assert_receive {:native_call, :mailbox_submit, [2, _, _, _]}
 
     assert {:ok, %Report{command_ref: ref}} =
              Grizzly.send_command(2, :switch_binary_get, [], mode: :async)
 
-    assert_receive {:native_call, :send_data_appl, [2, _, _]}
+    assert_receive {:native_call, :mailbox_submit, [2, _, _, _]}
     frame(c, 2, <<0x25, 3, 0xFF>>)
 
     assert_receive {:grizzly, :report,
@@ -222,7 +349,7 @@ defmodule Grizzly.Backends.ZwrapTest do
 
   test "destination endpoint uses Multi Channel, not Z/IP encapsulation", %{controller: c} do
     task = Task.async(fn -> Grizzly.send_command(2, :switch_binary_get, [], destination: 3) end)
-    assert_receive {:native_call, :send_data_appl, [2, <<0x60, 0x0D, 0, 3, 0x25, 2>>, _]}
+    assert_receive {:native_call, :mailbox_submit, [2, <<0x60, 0x0D, 0, 3, 0x25, 2>>, _, _]}
     frame(c, 2, <<0x25, 3, 0xFF>>, 3)
     assert {:ok, %Report{type: :command}} = Task.await(task)
   end
@@ -233,8 +360,8 @@ defmodule Grizzly.Backends.ZwrapTest do
         Grizzly.send_command(2, :switch_binary_set, [target_value: :on], supervision?: true)
       end)
 
-    assert_receive {:native_call, :send_data_appl,
-                    [2, <<0x6C, 1, properties, _::binary>>, context]}
+    assert_receive {:native_call, :mailbox_submit,
+                    [2, <<0x6C, 1, properties, _::binary>>, context, _]}
 
     API.emit(c, :send_data_appl_complete, %{context: context, status: :ok})
     session = Bitwise.band(properties, 0x3F)
@@ -253,11 +380,16 @@ defmodule Grizzly.Backends.ZwrapTest do
 
     frame(c, 2, <<0x6C, 1, 1, 3, 0x80, 3, 51>>)
     assert_receive {:grizzly, :report, %Report{type: :unsolicited}}
-    assert_receive {:native_call, :send_data_appl, [2, <<0x6C, 2, _::binary>>, nil]}
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x6C, 2, _::binary>>, nil, _]}
+
     frame(c, 2, <<0x6C, 1, 2, 3, 0x80, 3, 52>>, 3)
 
-    assert_receive {:native_call, :send_data_appl,
-                    [2, <<0x60, 0x0D, 0, 3, 0x6C, 2, _::binary>>, nil]}
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x6C, 2, _::binary>>, nil, opts]}
+
+    assert opts[:destination_endpoint] == 3
   end
 
   test "S2 inclusion preserves Grizzly's user interaction flow", %{controller: c} do
@@ -398,7 +530,7 @@ defmodule Grizzly.Backends.ZwrapTest do
 
   test "native controller death releases pending synchronous callers", %{controller: c} do
     task = Task.async(fn -> Grizzly.send_command(2, :switch_binary_get) end)
-    assert_receive {:native_call, :send_data_appl, _}
+    assert_receive {:native_call, :mailbox_submit, _}
     Process.exit(c, :kill)
     assert {:error, :backend_down} = Task.await(task)
     assert_receive {:zwrap_started, _}
@@ -503,7 +635,7 @@ defmodule Grizzly.Backends.ZwrapTest do
 
   test "closing a request session releases pending synchronous waiters" do
     task = Task.async(fn -> Grizzly.send_command(2, :switch_binary_get) end)
-    assert_receive {:native_call, :send_data_appl, _}
+    assert_receive {:native_call, :mailbox_submit, _}
     Grizzly.Connection.close(2)
     assert {:error, :backend_down} = Task.await(task)
   end
@@ -538,6 +670,396 @@ defmodule Grizzly.Backends.ZwrapTest do
     assert Backend.ready?()
   end
 
+  test "Multi Command routes children to requests, sessions and unsolicited handlers",
+       %{controller: c} do
+    {:ok, conn} =
+      Grizzly.Connection.open(2,
+        mode: :async,
+        unnamed: true,
+        session_commands: [:firmware_update_md_get]
+      )
+
+    Grizzly.subscribe(:battery_report)
+    Grizzly.subscribe(:wake_up_notification)
+    task = Task.async(fn -> Grizzly.send_command(2, :battery_get) end)
+    assert_receive {:native_call, :mailbox_submit, [2, <<0x80, 2>>, _, _]}
+    firmware = Commands.create!(:firmware_update_md_get, number_of_reports: 1, report_number: 1)
+    payload = multi([<<0x84, 7>>, <<0x80, 3, 51>>, Grizzly.ZWave.to_binary(firmware)])
+    frame(c, 2, payload)
+    assert {:ok, %Report{command: %{name: :battery_report}}} = Task.await(task)
+    assert_receive {:grizzly, :report, %Report{command: %{name: :wake_up_notification}}}
+
+    assert_receive {:grizzly, :report,
+                    %Report{command: %{name: :firmware_update_md_get}, command_ref: nil}}
+
+    refute_receive {:grizzly, :report,
+                    %Report{type: :unsolicited, command: %{name: :battery_report}}}
+
+    GenServer.stop(conn)
+  end
+
+  test "empty aggregate fragments are consumed even when handler state does not change", %{
+    controller: c
+  } do
+    Grizzly.subscribe(:association_report)
+    task = Task.async(fn -> Grizzly.send_command(2, :association_get, grouping_identifier: 1) end)
+    assert_receive {:native_call, :mailbox_submit, [2, <<0x85, 2, 1>>, _, _]}
+    frame(c, 2, multi([<<0x85, 3, 1, 5, 1>>]))
+    drain_receive()
+    refute_receive {:grizzly, :report, %Report{type: :unsolicited}}
+    frame(c, 2, <<0x85, 3, 1, 5, 0, 3>>)
+    assert {:ok, %Report{command: command}} = Task.await(task)
+    assert Command.param!(command, :nodes) == [3]
+  end
+
+  test "Supervision reports execution, not decoder or notification support", %{controller: c} do
+    frame(c, 2, supervised(1, <<0x25, 1, 0xFF>>))
+    assert_receive {:native_call, :send_data_appl_with_options, [2, <<0x6C, 2, 1, 0, 0>>, nil, _]}
+    frame(c, 2, supervised(2, <<0x85, 1, 1, 3>>))
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x6C, 2, 2, 0xFF, 0>>, nil, _]}
+
+    assert 3 in Grizzly.Associations.get(1).node_ids
+    frame(c, 2, supervised(3, <<0x85, 1, 2, 4>>))
+    assert_receive {:native_call, :send_data_appl_with_options, [2, <<0x6C, 2, 3, 2, 0>>, nil, _]}
+    refute 4 in Grizzly.Associations.get(1).node_ids
+    # GET under Supervision is unsupported, not executed with a fabricated success.
+    frame(c, 2, supervised(4, <<0x85, 2, 1>>))
+    assert_receive {:native_call, :send_data_appl_with_options, [2, <<0x6C, 2, 4, 0, 0>>, nil, _]}
+    refute_receive {:native_call, :send_data_appl_with_options, [2, <<0x85, 3, _::binary>>, _, _]}
+  end
+
+  test "Supervision duplicates and multicast follow-up do not repeat mutations", %{controller: c} do
+    payload = supervised(10, <<0x85, 4, 1, 3>>)
+    assert :ok = Grizzly.Associations.save(1, [3])
+    frame(c, 2, payload)
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x6C, 2, 10, 0xFF, 0>>, _, _]}
+
+    assert :ok = Grizzly.Associations.save(1, [3])
+    frame(c, 2, payload)
+    drain_receive()
+    assert 3 in Grizzly.Associations.get(1).node_ids
+    refute_receive {:native_call, :send_data_appl_with_options, _}
+
+    payload = supervised(11, <<0x85, 4, 1, 3>>)
+
+    API.emit(c, :unsolicited_frame_received, %{
+      node_id: 2,
+      destination_node_id: 99,
+      frame: payload,
+      rx_flags: 4
+    })
+
+    drain_receive()
+    refute 3 in Grizzly.Associations.get(1).node_ids
+    refute_receive {:native_call, :send_data_appl_with_options, _}
+    assert :ok = Grizzly.Associations.save(1, [3])
+    frame(c, 2, payload)
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x6C, 2, 11, 0xFF, 0>>, _, _]}
+
+    assert 3 in Grizzly.Associations.get(1).node_ids
+    frame(c, 2, payload)
+    drain_receive()
+    refute_receive {:native_call, :send_data_appl_with_options, _}
+  end
+
+  test "authorization is applied to every normalized child and security level", %{controller: c} do
+    Grizzly.subscribe(:native_event)
+    # A real, decodable NM status must never reach the RF inclusion workflow.
+    nm = Commands.create!(:node_remove_status, seq_number: 1, status: :done, node_id: 2)
+    frame(c, 2, multi([Grizzly.ZWave.to_binary(nm)]))
+    frame(c, 2, supervised(1, Grizzly.ZWave.to_binary(nm)))
+
+    for scheme <- [255, 253, 7, 1] do
+      API.emit(c, :unsolicited_frame_received, %{
+        node_id: 2,
+        frame: multi([supervised(2, <<0x85, 1, 1, 3>>)]),
+        security_scheme: scheme,
+        source_security_flags: 0x30,
+        controller_security_flags: 0x70
+      })
+    end
+
+    drain_receive()
+    assert Grizzly.Associations.get(1) == nil
+    refute_receive {:native_call, :send_data_appl_with_options, _}
+    refute_receive {:grizzly, :report, %Report{command: %{name: :node_remove_status}}}
+
+    API.emit(c, :unsolicited_frame_received, %{
+      node_id: 310,
+      source_endpoint: 12,
+      frame: multi([supervised(3, <<0x85, 1, 1, 3>>)]),
+      rx_flags: 2,
+      security_scheme: 2,
+      source_security_flags: 0x30,
+      controller_security_flags: 0x70
+    })
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [310, <<0x6C, 2, 3, 0xFF, 0>>, nil, opts]}
+
+    assert opts == [
+             security_scheme: 2,
+             source_endpoint: 0,
+             destination_endpoint: 12,
+             low_power: true
+           ]
+
+    assert 3 in Grizzly.Associations.get(1).node_ids
+  end
+
+  test "invalid and absent context cannot be silently upgraded to root singlecast", %{
+    controller: c
+  } do
+    Grizzly.subscribe(:native_event)
+
+    send(
+      Backend,
+      {:zwrap, :unsolicited_frame_received,
+       %{node_id: 2, frame: supervised(1, <<0x85, 1, 1, 3>>)}}
+    )
+
+    for invalid <- [
+          %{destination_node_id: 7},
+          %{destination_endpoint: 1},
+          %{source_endpoint: 128},
+          %{rx_flags: 0x40},
+          %{security_scheme: 254}
+        ] do
+      API.emit(
+        c,
+        :unsolicited_frame_received,
+        Map.merge(%{node_id: 2, frame: supervised(2, <<0x85, 1, 1, 3>>)}, invalid)
+      )
+    end
+
+    drain_receive()
+    assert Grizzly.Associations.get(1) == nil
+    assert_receive {:grizzly, :native_event, %{event: :receive_dropped}}
+    refute_receive {:native_call, :send_data_appl_with_options, _}
+  end
+
+  test "malformed Multi Command containers execute no partial children", %{controller: c} do
+    command = <<0x85, 1, 1, 3>>
+
+    for invalid <- [
+          <<0x8F, 1, 2, 4, command::binary>>,
+          <<0x8F, 1, 1, 4, command::binary, 0>>,
+          <<0x8F, 1, 1, 255, command::binary>>,
+          <<0x8F, 1, 0>>
+        ] do
+      frame(c, 2, invalid)
+    end
+
+    drain_receive()
+    assert Grizzly.Associations.get(1) == nil
+  end
+
+  test "normalization bounds count, length and nesting before recursive public decoders" do
+    alias Grizzly.Backends.Zwrap.Receiver
+
+    assert {:ok, [{:command, <<0x80, 3, 50>>}]} = Receiver.normalize(multi([<<0x80, 3, 50>>]))
+    frame = Enum.reduce(1..6, <<0x80, 3, 50>>, fn _, frame -> multi([frame]) end)
+    assert {:error, :nesting} = Receiver.normalize(frame)
+
+    assert {:error, :too_many_commands} =
+             Receiver.normalize(multi(List.duplicate(<<0x84, 7>>, 65)))
+
+    assert {:error, _} = Receiver.normalize(<<0x6C, 1, 1, 2, 0x80, 3, 0>>)
+    assert {:error, _} = Receiver.normalize(<<0x6C, 1, 0x40, 2, 0x80, 3>>)
+  end
+
+  test "native Version does not advertise decoder-only command classes", %{controller: c} do
+    frame(c, 2, <<0x86, 0x13, 0x25>>)
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x86, 0x14, 0x25, 0>>, _, _]}
+  end
+
+  test "admission is bounded without blocking the backend mailbox", %{controller: c} do
+    receiver = Process.whereis(Grizzly.Backends.Zwrap.Receiver)
+    Grizzly.subscribe(:native_event)
+    :sys.suspend(receiver)
+    on_exit(fn -> if Process.alive?(receiver), do: :sys.resume(receiver) end)
+    for _ <- 1..130, do: frame(c, 2, <<0x80, 3, 50>>)
+    assert MapSet.size(:sys.get_state(Backend).receive_pending) == 128
+    assert Backend.ready?()
+    assert_receive {:grizzly, :native_event, %{event: :receive_dropped, reason: :busy}}
+    :sys.resume(receiver)
+    drain_receive()
+    assert MapSet.size(:sys.get_state(Backend).receive_pending) == 0
+  end
+
+  test "full Supervision history fails closed instead of evicting an executed peer", %{
+    controller: c
+  } do
+    frame(c, 2, supervised(1, <<0x85, 1, 1, 3>>))
+    assert_receive {:native_call, :send_data_appl_with_options, _}
+
+    :sys.replace_state(Grizzly.Backends.Zwrap.Receiver, fn state ->
+      %{state | sessions: Enum.reduce(1..1023, state.sessions, &Map.put(&2, &1, %{}))}
+    end)
+
+    Grizzly.subscribe(:native_event)
+    frame(c, 3, supervised(1, <<0x85, 4, 1, 3>>))
+    drain_receive()
+    assert 3 in Grizzly.Associations.get(1).node_ids
+
+    assert_receive {:grizzly, :native_event,
+                    %{event: :receive_dropped, reason: :supervision_capacity}}
+
+    frame(c, 2, supervised(2, <<0x85, 4, 1, 3>>))
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x6C, 2, 2, 0xFF, 0>>, _, _]}
+
+    refute 3 in Grizzly.Associations.get(1).node_ids
+  end
+
+  defmodule UncorrelatedHandler do
+    @behaviour Grizzly.Requests.Handler
+
+    def init(_, _), do: {:ok, nil}
+    def handle_ack(state), do: {:continue, state}
+    def handle_command(_, state), do: {:continue, state}
+  end
+
+  test "custom native request handlers must supply explicit correlation" do
+    assert {:error, :unsupported_native_matcher} =
+             Grizzly.send_command(2, :battery_get, [], handler: {UncorrelatedHandler, []})
+
+    refute_receive {:native_call, :mailbox_submit, _}
+  end
+
+  test "ordinary async connections do not request a native lease; sessions renew and release", %{
+    controller: c
+  } do
+    {:ok, ordinary} = Grizzly.Connection.open(2, mode: :async, unnamed: true)
+    refute_receive {:native_call, :mailbox_hold, _}
+    GenServer.stop(ordinary)
+
+    {:ok, session} =
+      Grizzly.Connection.open(2, mode: :async, unnamed: true, session_commands: [:battery_report])
+
+    assert_receive {:native_call, :mailbox_hold, [2, 0]}
+    lease = :sys.get_state(Backend).sessions[session].lease
+    frame(c, 2, <<0x80, 3, 50>>)
+    assert_receive {:grizzly, :report, %Report{command: %{name: :battery_report}}}
+    assert_receive {:native_call, :mailbox_hold, [2, ^lease]}
+    GenServer.stop(session)
+    assert_receive {:native_call, :mailbox_release_lease, [^lease]}
+    assert :sys.get_state(Backend).sessions == %{}
+  end
+
+  test "queue acceptance cannot consume a report before native transport admission", %{
+    controller: c
+  } do
+    API.defer_admission(c)
+    task = Task.async(fn -> Grizzly.send_command(2, :battery_get, [], timeout: 2_000) end)
+    assert_receive {:native_call, :mailbox_submit, [2, _, context, _]}
+    frame(c, 2, <<0x80, 3, 50>>)
+    drain_receive()
+    assert Task.yield(task, 20) == nil
+    API.emit(c, :mailbox_admitted, %{context: context})
+    frame(c, 2, <<0x80, 3, 51>>)
+    assert {:ok, %Report{command: %{name: :battery_report}}} = Task.await(task)
+  end
+
+  test "the native helper is the only mailbox owner" do
+    refute Process.whereis(Grizzly.Backends.Zwrap.Mailbox)
+    assert Backend.ready?()
+  end
+
+  test "provisioning get and iteration retain LR identity and unknown metadata", %{controller: c} do
+    dsk = DSK.new(<<310::128>>)
+    vendor = <<0xFC, 100, :binary.copy(<<0x55>>, 100)::binary>>
+    tlv = <<0x6E, 4, 0, 1, 310::16>> <> vendor
+
+    for kind <- [:get, :iterate] do
+      task =
+        Task.async(fn ->
+          if kind == :get,
+            do: Grizzly.Network.get_node_provisioning(dsk),
+            else: Grizzly.Network.list_node_provisionings(255)
+        end)
+
+      {event, fields} =
+        if kind == :get do
+          assert_receive {:native_call, :get_provision, [_]}
+          {:provision_report, %{}}
+        else
+          assert_receive {:native_call, :iter_get_provision, [seq, 255]}
+          {:provision_iter_report, %{seq_no: seq, remaining: 0}}
+        end
+
+      API.emit(c, event, Map.merge(fields, %{dsk: dsk.raw, dsk_length: 16, tlv: tlv}))
+      assert {:ok, %Report{command: command}} = Task.await(task)
+
+      assert Command.param!(command, :meta_extensions) == [
+               network_status: {310, :included},
+               unknown: vendor
+             ]
+    end
+  end
+
+  test "malformed terminal provisioning metadata is an error, not a backend crash or stuck query",
+       %{controller: c} do
+    Grizzly.subscribe(:native_event)
+    backend = Process.whereis(Backend)
+    dsk = DSK.new(<<310::128>>)
+
+    for kind <- [:get, :iterate] do
+      task =
+        Task.async(fn ->
+          if kind == :get,
+            do: Grizzly.Network.get_node_provisioning(dsk),
+            else: Grizzly.Network.list_node_provisionings(255)
+        end)
+
+      {event, fields} =
+        if kind == :get do
+          assert_receive {:native_call, :get_provision, [_]}
+          {:provision_report, %{}}
+        else
+          assert_receive {:native_call, :iter_get_provision, [seq, 255]}
+          {:provision_iter_report, %{seq_no: seq, remaining: 0}}
+        end
+
+      API.emit(c, event, Map.merge(fields, %{dsk: dsk.raw, tlv: <<0x6E, 4, 0, 1, 1>>}))
+      assert {:error, :invalid_provisioning_metadata} = Task.await(task)
+
+      assert_receive {:grizzly, :native_event,
+                      %{event: :native_error, fields: %{reason: :invalid_provisioning_metadata}}}
+
+      assert Process.whereis(Backend) == backend
+      assert :sys.get_state(Backend).operations == %{}
+    end
+
+    task = Task.async(fn -> Grizzly.Network.get_node_provisioning(dsk) end)
+    assert_receive {:native_call, :get_provision, [_]}
+    API.emit(c, :provision_report, %{dsk: dsk.raw, tlv: <<0x6E, 4, 0, 1, 310::16>>})
+    assert {:ok, %Report{command: command}} = Task.await(task)
+    assert Command.param!(command, :meta_extensions) == [network_status: {310, :included}]
+  end
+
+  defp supervised(id, bytes), do: <<0x6C, 1, id, byte_size(bytes), bytes::binary>>
+
+  defp multi(frames),
+    do:
+      <<0x8F, 1, length(frames)>> <>
+        Enum.map_join(frames, fn frame -> <<byte_size(frame), frame::binary>> end)
+
+  defp drain_receive() do
+    :sys.get_state(Backend)
+    :sys.get_state(Grizzly.Backends.Zwrap.Receiver)
+    :sys.get_state(Backend)
+  end
+
   defp frame(controller, node_id, frame, endpoint \\ 0) do
     API.emit(controller, :unsolicited_frame_received, %{
       node_id: node_id,
@@ -547,13 +1069,13 @@ defmodule Grizzly.Backends.ZwrapTest do
     })
   end
 
-  test "more_info is Elixir awake policy rather than a rejected ZIP option", %{controller: c} do
+  test "more_info is compatible with the native mailbox idle grace", %{controller: c} do
     task =
       Task.async(fn ->
         Grizzly.send_command(2, :switch_binary_set, [target_value: :on], more_info: true)
       end)
 
-    assert_receive {:native_call, :send_data_appl, [2, _, context]}
+    assert_receive {:native_call, :mailbox_submit, [2, _, context, _]}
     API.emit(c, :send_data_appl_complete, %{context: context, status: :ok})
     assert {:ok, %Report{type: :ack_response}} = Task.await(task)
   end
@@ -656,77 +1178,4 @@ defmodule Grizzly.Backends.ZwrapTest do
     assert inspect(reason) =~ "conflicting Grizzly/Zwrap initialization setting"
     refute_receive {:zwrap_started, _}
   end
-
-  test "provisioning get and iteration retain LR identity and unknown metadata", %{controller: c} do
-    dsk = DSK.new(<<310::128>>)
-    vendor = <<0xFC, 100, :binary.copy(<<0x55>>, 100)::binary>>
-    tlv = <<0x6E, 4, 0, 1, 310::16>> <> vendor
-
-    for kind <- [:get, :iterate] do
-      task =
-        Task.async(fn ->
-          if kind == :get,
-            do: Grizzly.Network.get_node_provisioning(dsk),
-            else: Grizzly.Network.list_node_provisionings(255)
-        end)
-
-      {event, fields} =
-        if kind == :get do
-          assert_receive {:native_call, :get_provision, [_]}
-          {:provision_report, %{}}
-        else
-          assert_receive {:native_call, :iter_get_provision, [seq, 255]}
-          {:provision_iter_report, %{seq_no: seq, remaining: 0}}
-        end
-
-      API.emit(c, event, Map.merge(fields, %{dsk: dsk.raw, dsk_length: 16, tlv: tlv}))
-      assert {:ok, %Report{command: command}} = Task.await(task)
-
-      assert Command.param!(command, :meta_extensions) == [
-               network_status: {310, :included},
-               unknown: vendor
-             ]
-    end
-  end
-
-  test "malformed terminal provisioning metadata is an error, not a backend crash or stuck query",
-       %{controller: c} do
-    Grizzly.subscribe(:native_event)
-    backend = Process.whereis(Backend)
-    dsk = DSK.new(<<310::128>>)
-
-    for kind <- [:get, :iterate] do
-      task =
-        Task.async(fn ->
-          if kind == :get,
-            do: Grizzly.Network.get_node_provisioning(dsk),
-            else: Grizzly.Network.list_node_provisionings(255)
-        end)
-
-      {event, fields} =
-        if kind == :get do
-          assert_receive {:native_call, :get_provision, [_]}
-          {:provision_report, %{}}
-        else
-          assert_receive {:native_call, :iter_get_provision, [seq, 255]}
-          {:provision_iter_report, %{seq_no: seq, remaining: 0}}
-        end
-
-      API.emit(c, event, Map.merge(fields, %{dsk: dsk.raw, tlv: <<0x6E, 4, 0, 1, 1>>}))
-      assert {:error, :invalid_provisioning_metadata} = Task.await(task)
-
-      assert_receive {:grizzly, :native_event,
-                      %{event: :native_error, fields: %{reason: :invalid_provisioning_metadata}}}
-
-      assert Process.whereis(Backend) == backend
-      assert :sys.get_state(Backend).operations == %{}
-    end
-
-    task = Task.async(fn -> Grizzly.Network.get_node_provisioning(dsk) end)
-    assert_receive {:native_call, :get_provision, [_]}
-    API.emit(c, :provision_report, %{dsk: dsk.raw, tlv: <<0x6E, 4, 0, 1, 310::16>>})
-    assert {:ok, %Report{command: command}} = Task.await(task)
-    assert Command.param!(command, :meta_extensions) == [network_status: {310, :included}]
-  end
-
 end

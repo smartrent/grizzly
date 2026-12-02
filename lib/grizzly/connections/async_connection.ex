@@ -14,6 +14,14 @@ defmodule Grizzly.Connections.AsyncConnection do
   def start_link(options, node, opts \\ []),
     do: @implementation.start_link(options, node, Keyword.put(opts, :mode, :async))
 
+  if @implementation == Grizzly.Backends.Zwrap.Connection do
+    alias Grizzly.Backends.Zwrap.Deadline
+
+    defp prepare_options(opts), do: Deadline.stamp(opts)
+  else
+    defp prepare_options(opts), do: opts
+  end
+
   @spec send_command(GenServer.name() | Grizzly.node_id(), Grizzly.ZWave.Command.t(), keyword()) ::
           {:ok, reference()}
   def send_command(node_or_conn, command, opts \\ [])
@@ -22,7 +30,7 @@ defmodule Grizzly.Connections.AsyncConnection do
     do: send_command(via_name(node), command, opts)
 
   def send_command(connection, command, opts),
-    do: GenServer.call(connection, {:send_command, command, opts}, 140_000)
+    do: GenServer.call(connection, {:send_command, command, prepare_options(opts)}, 140_000)
 
   @spec stop_command(Grizzly.node_id() | pid(), reference()) :: :ok
   def stop_command(node, ref), do: GenServer.call(via_name(node), {:stop_command, ref})
