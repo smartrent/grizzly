@@ -85,7 +85,7 @@ defmodule Grizzly.MixProject do
 
   defp zwrap_dep() do
     if @backend == :zwrap do
-      path = System.get_env("GRIZZLY_ZWRAP_PATH") || "../zipato-zwrap-parity"
+      path = System.get_env("GRIZZLY_ZWRAP_PATH") || "../zwrap-rust"
       [{:zwrap, path: Path.expand(path)}]
     else
       []

@@ -2,8 +2,8 @@
 # Production application artifacts; physical radio / Nerves acceptance is separate.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-export ZWAVE_CORE_ROOT=${ZWAVE_CORE_ROOT:-"$ROOT/../zipato-zwave-core-parity"}
-export GRIZZLY_ZWRAP_PATH=${GRIZZLY_ZWRAP_PATH:-"$ROOT/../zipato-zwrap-parity"}
+export ZWAVE_CORE_ROOT=${ZWAVE_CORE_ROOT:-"$ROOT/../zipato-zwave-core"}
+export GRIZZLY_ZWRAP_PATH=${GRIZZLY_ZWRAP_PATH:-"$ROOT/../zwrap-rust"}
 ZWAVE_CORE_ROOT=$(realpath "$ZWAVE_CORE_ROOT")
 GRIZZLY_ZWRAP_PATH=$(realpath "$GRIZZLY_ZWRAP_PATH")
 export ZWAVE_CORE_ROOT GRIZZLY_ZWRAP_PATH

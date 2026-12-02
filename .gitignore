@@ -33,3 +33,6 @@ nerves_hub-*.tar
 
 # Ignore local config files
 /config/test.local.exs
+
+# Python host-validation helpers.
+/scripts/__pycache__/
