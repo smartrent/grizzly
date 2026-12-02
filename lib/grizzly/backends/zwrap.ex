@@ -8,6 +8,7 @@ defmodule Grizzly.Backends.Zwrap do
   """
   use GenServer
 
+  alias Grizzly.Backends.Zwrap.Capabilities
   alias Grizzly.Backends.Zwrap.Connection, as: NativeConnection
   alias Grizzly.Backends.Zwrap.Deadline
   alias Grizzly.Backends.Zwrap.Directory
@@ -167,6 +168,7 @@ defmodule Grizzly.Backends.Zwrap do
     opts = Keyword.delete(opts, :mailbox_options)
     opts = Keyword.put_new(opts, :serial_port, options.serial_port)
     opts = initialization_options(options, opts)
+    opts = Keyword.put(opts, :application_profile, :grizzly_v1)
 
     if Code.ensure_loaded?(api) do
       paths = Module.concat([Zwrap, Controller]).resolve_core_paths(opts)
@@ -312,6 +314,9 @@ defmodule Grizzly.Backends.Zwrap do
 
         Management.local?(command) ->
           Management.submit(state, entry)
+
+        node_id == :gateway and Capabilities.query_command?(command) and entry.endpoint == 0 ->
+          Management.application_query(state, entry)
 
         node_id == :gateway ->
           {:error, :unsupported_backend_command}

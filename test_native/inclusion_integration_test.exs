@@ -79,6 +79,9 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
           serial_port: "tcp://127.0.0.1:#{serial}",
           associations_file: Path.join(dir, "associations.etf"),
           inclusion_handler: self(),
+          manufacturer_id: if(context[:application_fixture], do: 271),
+          product_type: if(context[:application_fixture], do: 1),
+          product_id: if(context[:application_fixture], do: 2),
           zwrap_options: [
             data_dir: dir,
             rf_region: :us_lr,
@@ -191,6 +194,88 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     end
   end
 
+  @tag controller_id: 7, application_fixture: true
+  test "published NIF and secure application queries use the actual helper profile", context do
+    assert {:ok, %Report{command: nif}} =
+             Grizzly.send_command(:gateway, :application_node_info_get)
+
+    classes = Command.param!(nif, :command_classes)
+    assert :version in classes[:secure_supported]
+    assert :manufacturer_specific in classes[:secure_supported]
+    refute :zwaveplus_info in classes[:non_secure_supported]
+    refute :zip in classes[:non_secure_supported]
+    assert {:ok, %Report{command: version}} = Grizzly.send_command(:gateway, :version_get)
+    assert Grizzly.ZWave.to_binary(version) == <<0x86, 0x12, 7, 7, 18, 8, 0>>
+
+    assert {:ok, %Report{command: identity}} =
+             Grizzly.send_command(:gateway, :manufacturer_specific_get)
+
+    assert Grizzly.ZWave.to_binary(identity) == <<0x72, 5, 271::16, 1::16, 2::16>>
+    # The published NIF is the bytes actually submitted to the NCP, not the RD
+    # record or a list reconstructed solely from decoder modules.
+    assert {:ok,
+            <<1, 3, generic, specific, _::binary-size(11), count, public::binary-size(count),
+              _::binary>>} = Zwrap.control(context.controller, :application_info)
+
+    assert serial_nif(context) ==
+             Base.encode16(<<0x03, generic, specific, count, public::binary>>)
+
+    dsk = post(context, "/api/network/add", ~s({"type":"s2_switch_binary","requested_keys":4}))
+
+    dsk =
+      dsk
+      |> String.split("-")
+      |> Enum.map(&String.to_integer/1)
+      |> Enum.map_join(&Base.encode16(<<&1::16>>))
+      |> Base.decode16!()
+
+    assert :ok = Zwrap.add_provision(context.controller, dsk, <<0x6D, 1, 1>>)
+    post(context, "/api/network/learn", ~s({"index":0,"mode":"smartstart"}))
+
+    assert_receive {:grizzly, :native_event,
+                    %{event: :inclusion_status, fields: %{status: :done, node_id: 2}}},
+                   35_000
+
+    # The completed inclusion report is sufficient for these device queries;
+    # the SmartStart middleware guard can remain active after completion.
+
+    Grizzly.subscribe(:raw_frame)
+    assert :ok = Zwrap.subscribe(context.controller)
+
+    for {payload, summary} <- [
+          {"8611", "Version Report"},
+          {"7204", "Manufacturer Specific Report"},
+          {"861386", "Version Command Class Report"}
+        ] do
+      post(context, "/api/network/report", ~s({"index":0,"payload":"#{payload}"}))
+      expected = Base.decode16!(payload)
+
+      received =
+        receive do
+          {:grizzly, :raw_frame, %{frame: ^expected} = received} -> received
+        after
+          5_000 ->
+            {trace, _} =
+              System.cmd(
+                context.python,
+                [
+                  "-c",
+                  "import sys,urllib.request; print(urllib.request.urlopen(sys.argv[1]).read().decode())",
+                  context.url <> "/api/logs/zwave"
+                ],
+                stderr_to_stdout: true
+              )
+
+            IO.puts("Application query failure trace: " <> trace)
+            flunk("missing application query #{payload}")
+        end
+
+      assert received.security_scheme == 3
+      assert_receive {:zwrap, :send_data_appl_complete, %{context: nil, status: :ok}}, 5_000
+      wait_until(fn -> reply_logged?(context, summary) end, 100)
+    end
+  end
+
   @tag controller_id: 7, mailbox_fixture: true
   test "upstream sleeping queue, deadlines and session holds through the real helper", context do
     assert :ok =
@@ -284,6 +369,40 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
   defp wake_device(context) do
     post(context, "/api/network/online", ~s({"index":0,"online":true}))
     post(context, "/api/network/report", ~s({"index":0,"payload":"8407"}))
+  end
+
+  defp serial_nif(context) do
+    script = """
+    import json, sys, urllib.request
+    with urllib.request.urlopen(sys.argv[1], timeout=5) as response:
+      events = json.load(response)
+    print([e['payload'].replace(' ', '') for e in events if
+           e['direction'] == 'rx' and e['summary'] == 'REQ 0x03'][-1])
+    """
+
+    {output, 0} =
+      System.cmd(context.python, ["-c", script, context.url <> "/api/logs/serial"],
+        stderr_to_stdout: true
+      )
+
+    String.trim(output)
+  end
+
+  defp reply_logged?(context, summary) do
+    script = """
+    import json, sys, urllib.request
+    with urllib.request.urlopen(sys.argv[1], timeout=5) as response:
+      events = json.load(response)
+    print(any(e['direction'] == 'controller->node' and e['summary'] ==
+              'S2 Message Encapsulation [' + sys.argv[2] + ']' for e in events))
+    """
+
+    {output, 0} =
+      System.cmd(context.python, ["-c", script, context.url <> "/api/logs/zwave", summary],
+        stderr_to_stdout: true
+      )
+
+    String.trim(output) == "True"
   end
 
   defp wire_count(context, payload) do

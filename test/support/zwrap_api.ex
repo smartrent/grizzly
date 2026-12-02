@@ -70,11 +70,26 @@ defmodule GrizzlyTest.ZwrapAPI do
   def control(_controller, :capabilities, []),
     do: {:ok, <<4, 1::16, 160::16, 1, 2, 3, 4, 0x1FFF9::32>>}
 
+  def control(controller, :application_info, []) do
+    Agent.get(controller, fn state ->
+      {:ok,
+       Map.get(
+         state,
+         :application_info,
+         <<1, 255, 2, 7, 7, 7, 18, 8, 0, 271::16, 1::16, 2::16, 5, 0x55, 0x56, 0x9F, 0x86, 0x72,
+           0>>
+       )}
+    end)
+  end
+
   def control(controller, operation, opts) do
     %{owner: owner, result: result} = Agent.get(controller, & &1)
     send(owner, {:native_call, :control, [operation, opts]})
     if result == :ok, do: {:ok, <<>>}, else: result
   end
+
+  def application_info(controller, value),
+    do: Agent.update(controller, &Map.put(&1, :application_info, value))
 
   def defer_admission(controller), do: Agent.update(controller, &%{&1 | admit: false})
 

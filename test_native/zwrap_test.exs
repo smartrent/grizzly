@@ -881,6 +881,145 @@ defmodule Grizzly.Backends.ZwrapTest do
                     [2, <<0x86, 0x14, 0x25, 0>>, _, _]}
   end
 
+  test "native local Version and NIF queries agree with RF capability answers", %{controller: c} do
+    assert {:ok, %Report{command: command}} =
+             Grizzly.send_command(:gateway, :application_node_info_get)
+
+    classes = Command.param!(command, :command_classes)
+    assert :version in classes[:non_secure_supported]
+    assert :manufacturer_specific in classes[:non_secure_supported]
+    refute :association in classes[:non_secure_supported]
+
+    assert {:ok, %Report{command: v}} =
+             Grizzly.send_command(:gateway, :version_command_class_get,
+               command_class: :association
+             )
+
+    assert Command.param!(v, :version) == 0
+    assert {:ok, %Report{command: v}} = Grizzly.send_command(:gateway, :version_get)
+    assert Grizzly.ZWave.to_binary(v) == <<0x86, 0x12, 7, 7, 18, 8, 0>>
+    frame(c, 2, <<0x86, 0x11>>, 3)
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x86, 0x12, 7, 7, 18, 8, 0>>, nil, opts]}
+
+    assert opts[:destination_endpoint] == 3
+    frame(c, 2, <<0x86, 0x13, 0xEE>>)
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x86, 0x14, 0xEE, 0>>, nil, _]}
+
+    frame(c, 2, <<0x72, 4>>)
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x72, 5, 271::16, 1::16, 2::16>>, nil, _]}
+
+    assert {:ok, %Report{command: m}} = Grizzly.send_command(:gateway, :manufacturer_specific_get)
+    assert Command.param!(m, :manufacturer_id) == 271
+    refute_receive {:native_call, :mailbox_submit, _}
+  end
+
+  test "effective secure capability lists are not advertised at weaker schemes", %{controller: c} do
+    API.application_info(
+      c,
+      <<1, 3, 2, 7, 7, 7, 18, 8, 0, 271::16, 1::16, 2::16, 3, 0x55, 0x56, 0x9F, 2, 0x86, 0x72>>
+    )
+
+    assert {:ok, %Report{command: info}} =
+             Grizzly.send_command(:gateway, :application_node_info_get)
+
+    assert Command.param!(info, :command_classes)[:secure_supported] == [
+             :version,
+             :manufacturer_specific
+           ]
+
+    for scheme <- [255, 2] do
+      API.emit(c, :unsolicited_frame_received, %{
+        node_id: 2,
+        frame: <<0x86, 0x11>>,
+        security_scheme: scheme,
+        source_security_flags: if(scheme == 2, do: 0x20, else: 0),
+        controller_security_flags: 0x60
+      })
+    end
+
+    drain_receive()
+    refute_receive {:native_call, :send_data_appl_with_options, _}
+
+    API.emit(c, :unsolicited_frame_received, %{
+      node_id: 2,
+      frame: <<0x86, 0x11>>,
+      security_scheme: 3,
+      source_security_flags: 0x40,
+      controller_security_flags: 0x60
+    })
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x86, 0x12, _::binary>>, nil, opts]}
+
+    assert opts[:security_scheme] == 3
+    API.application_info(c, <<1, 3, 2>>)
+
+    assert {:error, :invalid_application_info} =
+             Grizzly.send_command(:gateway, :application_node_info_get)
+
+    assert Backend.ready?()
+  end
+
+  test "native association reports project endpoints and capacity without false lifeline claims",
+       %{controller: c} do
+    assert :ok = Grizzly.Associations.save(1, [{3, 2}])
+    frame(c, 2, <<0x85, 2, 1>>)
+    assert_receive {:native_call, :send_data_appl_with_options, [2, <<0x85, 3, 1, 1, 0>>, nil, _]}
+    frame(c, 2, <<0x8E, 2, 1>>)
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x8E, 3, 1, 1, 0, 0, 3, 2>>, nil, _]}
+
+    frame(c, 2, <<0x59, 5, 0, 1>>)
+    assert_receive {:native_call, :send_data_appl_with_options, [2, <<0x59, 6, 1, 0>>, nil, _]}
+  end
+
+  test "native association report capacity and fragments reflect the actual stored group", %{
+    controller: c
+  } do
+    :sys.replace_state(Grizzly.Associations, &%{&1 | max_per_group: 130})
+    assert :ok = Grizzly.Associations.save_exact(1, Enum.map(1..65, &{&1, 1}))
+    frame(c, 2, <<0x8E, 2, 1>>)
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x8E, 3, 1, 130, 1, 0, entries::binary>>, nil, _]}
+
+    assert byte_size(entries) == 128
+
+    assert_receive {:native_call, :send_data_appl_with_options,
+                    [2, <<0x8E, 3, 1, 130, 0, 0, 65, 1>>, nil, _]}
+  end
+
+  test "invalid or over-capacity native association mutations do not partially write", %{
+    controller: c
+  } do
+    for {cmd, id} <-
+          Enum.with_index(
+            [
+              <<0x85, 1, 1, 3, 4>>,
+              <<0x85, 1, 1, 233>>,
+              <<0x8E, 1, 1, 0, 3, 0x81>>,
+              <<0x8E, 4>>,
+              <<0x8E, 1, 1, 3, 0, 4>>
+            ],
+            1
+          ) do
+      frame(c, 2, supervised(id, cmd))
+
+      assert_receive {:native_call, :send_data_appl_with_options,
+                      [2, <<0x6C, 2, ^id, status, 0>>, nil, _]}
+
+      assert status in [0, 2]
+      assert Grizzly.Associations.get(1) == nil
+    end
+  end
+
   test "admission is bounded without blocking the backend mailbox", %{controller: c} do
     receiver = Process.whereis(Grizzly.Backends.Zwrap.Receiver)
     Grizzly.subscribe(:native_event)

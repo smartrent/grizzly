@@ -74,6 +74,15 @@ defmodule Grizzly.Associations do
     GenServer.call(server, {:save, grouping_id, node_ids})
   end
 
+  @doc false
+  def group_snapshot(server \\ __MODULE__, grouping_id),
+    do: GenServer.call(server, {:group_snapshot, grouping_id})
+
+  @doc false
+  # Native application mutations must not partially write on capacity failure.
+  def save_exact(server \\ __MODULE__, grouping_id, node_ids),
+    do: GenServer.call(server, {:save_exact, grouping_id, node_ids})
+
   @doc """
   Get all the associations
   """
@@ -155,6 +164,23 @@ defmodule Grizzly.Associations do
     write_associations(file_path, new_associations)
 
     if length(new_node_ids) == length(Enum.uniq(current_node_ids ++ node_ids)) do
+      {:reply, :ok, state}
+    else
+      {:reply, :error, state}
+    end
+  end
+
+  def handle_call({:group_snapshot, group}, _from, state) do
+    nodes = Map.get(read_all_associations(state.file_path), group, [])
+    {:reply, {state.max_per_group, nodes}, state}
+  end
+
+  def handle_call({:save_exact, group, nodes}, _from, state) do
+    associations = read_all_associations(state.file_path)
+    updated = Enum.uniq(Map.get(associations, group, []) ++ nodes)
+
+    if length(updated) <= state.max_per_group do
+      write_associations(state.file_path, Map.put(associations, group, updated))
       {:reply, :ok, state}
     else
       {:reply, :error, state}

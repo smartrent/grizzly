@@ -6,6 +6,7 @@ defmodule Grizzly.Backends.Zwrap.Receiver do
 
   alias Grizzly.Backends.Zwrap, as: Backend
   alias Grizzly.Backends.Zwrap.Application
+  alias Grizzly.Backends.Zwrap.Capabilities
   alias Grizzly.Report
   alias Grizzly.ZWave
   alias Grizzly.ZWave.Commands
@@ -181,14 +182,38 @@ defmodule Grizzly.Backends.Zwrap.Receiver do
         :indeterminate -> :fail
       end
     else
-      {:error, :unauthorized} -> :discard
-      _ -> :no_support
+      {:error, :unauthorized} ->
+        :discard
+
+      {:error, %Grizzly.ZWave.DecodeError{}} when not supervised? ->
+        raw_version_query(bytes, fields, snapshot)
+
+      _ ->
+        :no_support
     end
   rescue
     _ -> :fail
   catch
     :exit, _ -> :fail
   end
+
+  defp raw_version_query(<<0x86, 0x13, cc>> = bytes, fields, snapshot) do
+    with :ok <- authorize(bytes, fields),
+         {:ok, info} <- Capabilities.query(snapshot),
+         true <- Capabilities.supports?(info, 0x86, fields.security_scheme) do
+      # Version v1 must answer unknown class IDs with zero too. Do not require
+      # the public codec to know every possible requested class.
+      reply_raw(
+        snapshot,
+        fields,
+        <<0x86, 0x14, cc, Capabilities.version(info, cc, fields.security_scheme)>>
+      )
+    else
+      _ -> :discard
+    end
+  end
+
+  defp raw_version_query(_, _, _), do: :no_support
 
   defp decode(<<cc, _::binary>>) when cc in [0x34, 0x4D, 0x52, 0x54, 0x67],
     do: {:error, :unauthorized}
@@ -202,6 +227,18 @@ defmodule Grizzly.Backends.Zwrap.Receiver do
   defp decode(<<0x9F, 3, _::binary>>), do: {:error, :unsupported_security_wrapper}
   defp decode(<<0x6C, 1, _::binary>>), do: {:error, :nested_supervision}
 
+  defp decode(<<0x8E, cmd, _group, body::binary>> = bytes) when cmd in [1, 4] do
+    case :binary.split(body, <<0>>) do
+      [_, endpoints] when rem(byte_size(endpoints), 2) != 0 or endpoints == <<>> ->
+        {:error, :invalid_association_endpoints}
+
+      _ ->
+        ZWave.from_binary(bytes)
+    end
+  end
+
+  defp decode(<<0x8E, cmd>>) when cmd in [1, 4], do: {:error, :invalid_association_group}
+  defp decode(<<0x85, cmd>>) when cmd in [1, 4], do: {:error, :invalid_association_group}
   defp decode(bytes), do: ZWave.from_binary(bytes)
 
   defp authorize(<<cc, _::binary>>, fields) do
@@ -259,7 +296,8 @@ defmodule Grizzly.Backends.Zwrap.Receiver do
       send(pid, {:backend_session, command})
     end
 
-    {status, actions} = Application.execute(fields.node_id, command)
+    {status, actions} =
+      Application.execute(fields.node_id, command, snapshot, fields.security_scheme)
 
     Enum.reduce(actions, status, fn action, status ->
       if run_action(action, fields, snapshot) == :ok, do: status, else: :fail
@@ -283,12 +321,14 @@ defmodule Grizzly.Backends.Zwrap.Receiver do
     reply(snapshot, fields, command)
   end
 
-  defp reply(snapshot, fields, command) do
+  defp reply(snapshot, fields, command), do: reply_raw(snapshot, fields, ZWave.to_binary(command))
+
+  defp reply_raw(snapshot, fields, bytes) do
     if singlecast?(fields) do
       snapshot.api.send_data_appl_with_options(
         snapshot.controller,
         fields.node_id,
-        ZWave.to_binary(command),
+        bytes,
         nil,
         security_scheme: fields.security_scheme,
         source_endpoint: fields.destination_endpoint,

@@ -1,6 +1,7 @@
 defmodule Grizzly.Backends.Zwrap.Management do
   @moduledoc false
 
+  alias Grizzly.Backends.Zwrap.Capabilities
   alias Grizzly.ZWave.Command
   alias Grizzly.ZWave.CommandClasses
   alias Grizzly.ZWave.CommandClasses.NodeProvisioning
@@ -34,6 +35,16 @@ defmodule Grizzly.Backends.Zwrap.Management do
     _error in [ArgumentError, FunctionClauseError, MatchError, KeyError] ->
       {:error, :invalid_backend_argument}
   end
+
+  def application_query(state, entry) do
+    with {:ok, info} <- Capabilities.query(state),
+         {:ok, report} <- Capabilities.report(info, entry.command, :local) do
+      send(entry.pid, {:backend_report, entry.ref, report})
+      {:ok, state}
+    end
+  end
+
+  defp dispatch(:application_node_info_get, state, entry), do: application_query(state, entry)
 
   defp dispatch(:node_add, state, entry) do
     case Command.param(entry.command, :mode, :node_add_s2_any) do

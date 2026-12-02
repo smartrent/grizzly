@@ -235,14 +235,29 @@ defmodule Grizzly do
         :gateway,
         :version_command_class_get,
         [command_class: command_class],
-        _opts
+        opts
       )
       when is_extra_command(command_class) do
-    {:ok, version_report} = VersionReports.version_report_for(command_class)
-    {:ok, %Report{command: version_report, node_id: :gateway, status: :complete, type: :command}}
+    if Grizzly.Backend.zwrap?() do
+      send_command_via_connection(
+        :gateway,
+        :version_command_class_get,
+        [command_class: command_class],
+        opts
+      )
+    else
+      {:ok, version_report} = VersionReports.version_report_for(command_class)
+
+      {:ok,
+       %Report{command: version_report, node_id: :gateway, status: :complete, type: :command}}
+    end
   end
 
   def send_command(node_id, command_name, args, opts) do
+    send_command_via_connection(node_id, command_name, args, opts)
+  end
+
+  defp send_command_via_connection(node_id, command_name, args, opts) do
     # always open a connection. If the connection is already opened this
     # will not establish a new connection
 
