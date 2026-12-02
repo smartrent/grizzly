@@ -2,7 +2,7 @@
 min_version = { hard = "2026.4.8" }
 
 [tools]
-erlang = "28"
+erlang = "28.5.0.9"
 elixir = "1.19.3-otp-28"
 
 [settings]
