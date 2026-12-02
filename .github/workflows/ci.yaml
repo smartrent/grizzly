@@ -37,11 +37,11 @@ jobs:
             latest: false
             warnings_as_errors: false
           - elixir: "1.19.3"
-            erlang: "28.1.1"
+            erlang: "28.5.0.9"
             latest: true
             warnings_as_errors: true
           - elixir: "1.18.4"
-            erlang: "27.3.4.2"
+            erlang: "27.3.4.20"
             latest: false
             warnings_as_errors: true
 
