@@ -124,7 +124,8 @@ defmodule Grizzly.InclusionServer do
       dsk_requested_length: 0,
       dsk: nil,
       smartstart?: false,
-      node_add_status_cmd: nil
+      node_add_status_cmd: nil,
+      last_native_terminal: nil
     }
 
     case StatusServer.get() do
@@ -332,18 +333,32 @@ defmodule Grizzly.InclusionServer do
         {:grizzly, :report, %Report{type: :command, command: command, node_id: node_id}},
         state
       ) do
-    handle_report(command, node_id, state)
+    if Grizzly.Backend.zwrap?() and
+         command.name in [:node_add_status, :node_remove_status, :learn_mode_set_status] do
+      id = {Command.param(command, :operation_epoch), Command.param(command, :operation_id)}
+
+      if id == state.last_native_terminal and elem(id, 1) != nil do
+        {:noreply, state}
+      else
+        handle_report(command, node_id, %{state | last_native_terminal: id})
+      end
+    else
+      handle_report(command, node_id, state)
+    end
   end
 
   def handle_info({:grizzly, :report, %Report{type: :timeout, command_ref: command_ref}}, state) do
     status = StatusServer.get()
 
-    {new_server_status, new_adapter_state} =
-      state.adapter.handle_timeout(status, command_ref, state.adapter_state)
+    if Grizzly.Backend.zwrap?() and command_ref != state.adapter_state.command_ref do
+      {:noreply, state}
+    else
+      {new_server_status, new_adapter_state} =
+        state.adapter.handle_timeout(status, command_ref, state.adapter_state)
 
-    new_state = set_status(state, new_server_status)
-
-    {:noreply, %{new_state | adapter_state: new_adapter_state}}
+      new_state = set_status(state, new_server_status)
+      {:noreply, %{new_state | adapter_state: new_adapter_state}}
+    end
   end
 
   def handle_info({:grizzly, :error, :backend_down}, state) do
@@ -459,7 +474,9 @@ defmodule Grizzly.InclusionServer do
     node_id = Command.param!(cmd, :node_id)
     status = Command.param!(cmd, :status)
 
-    if status != :failed do
+    if status not in [:failed, :cancelled] and
+         (not Grizzly.Backend.zwrap?() or
+            (node_id in 1..232 or node_id in 256..4000)) do
       granted_keys = Command.param(cmd, :granted_keys, [])
       kex_fail_type = Command.param(cmd, :kex_fail_type, nil)
       dsk = Command.param(cmd, :input_dsk, state.dsk)

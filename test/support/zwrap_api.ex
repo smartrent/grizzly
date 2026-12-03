@@ -5,7 +5,18 @@ defmodule GrizzlyTest.ZwrapAPI do
   def start_link(opts) do
     owner = Keyword.fetch!(opts, :owner)
     send(owner, {:zwrap_started, opts})
-    Agent.start_link(fn -> %{owner: owner, subscriber: nil, result: :ok, admit: true} end)
+
+    Agent.start_link(fn ->
+      %{
+        owner: owner,
+        subscriber: nil,
+        result: :ok,
+        admit: true,
+        operation: nil,
+        next_operation: 0,
+        identity: {1, <<1, 2, 3, 4>>}
+      }
+    end)
   end
 
   def subscribe(controller) do
@@ -38,6 +49,30 @@ defmodule GrizzlyTest.ZwrapAPI do
 
   def emit(controller, event, fields) do
     subscriber = Agent.get(controller, & &1.subscriber)
+    operation = Agent.get(controller, & &1.operation)
+
+    lifecycle? =
+      event in [
+        :inclusion_status,
+        :inclusion_keys_report,
+        :inclusion_dsk_report,
+        :node_remove_status,
+        :failed_node_remove_status,
+        :set_default,
+        :control_complete,
+        :network_update_request_status,
+        :node_neighbor_update_status
+      ]
+
+    fields =
+      if lifecycle? and operation,
+        do: Map.put_new(fields, :operation_id, operation.operation_id),
+        else: fields
+
+    if event == :set_default and fields[:result] == :success and
+         fields[:operation_id] == operation[:operation_id] do
+      Agent.update(controller, &%{&1 | identity: {1, fields.home_id}})
+    end
 
     fields =
       if event == :send_data_appl_complete,
@@ -51,6 +86,78 @@ defmodule GrizzlyTest.ZwrapAPI do
         else: fields
 
     send(subscriber, {:zwrap, event, fields})
+
+    terminal? =
+      event in [
+        :node_remove_status,
+        :failed_node_remove_status,
+        :set_default,
+        :control_complete,
+        :network_update_request_status,
+        :node_neighbor_update_status
+      ] or
+        (event == :inclusion_status and fields[:status] in [:done, :failed, :security_failed])
+
+    # Tests may send malformed outcomes deliberately; keep their ownership until
+    # a well-formed terminal callback is explicitly supplied.
+    valid? = event != :inclusion_status or valid_classes?(fields[:command_class_bytes], 35)
+
+    if terminal? and operation != nil and fields[:operation_id] == operation.operation_id and
+         valid? do
+      Agent.update(controller, &%{&1 | operation: nil})
+      send(subscriber, {:zwrap, :management_event, Map.put(operation, :active, false)})
+    end
+  end
+
+  defp valid_classes?([], _), do: true
+  defp valid_classes?([v | rest], n) when v in 0..255 and n > 0, do: valid_classes?(rest, n - 1)
+  defp valid_classes?(_, _), do: false
+
+  def management_start(controller, function, opts) do
+    {owner, result} = Agent.get(controller, &{&1.owner, &1.result})
+    args = if opts[:node_id], do: [opts[:node_id]], else: []
+    send(owner, {:native_call, function, args})
+
+    if result == :ok do
+      operation =
+        Agent.get_and_update(controller, fn s ->
+          id = s.next_operation + 1
+
+          op = %{
+            operation_id: id,
+            kind: function,
+            active: true,
+            autonomous: false,
+            node_id: opts[:node_id] || 0
+          }
+
+          {op, %{s | operation: op, next_operation: id}}
+        end)
+
+      send(Agent.get(controller, & &1.subscriber), {:zwrap, :management_event, operation})
+      {:ok, operation.operation_id}
+    else
+      result
+    end
+  end
+
+  def management_cancel(controller, id) do
+    state = Agent.get(controller, & &1)
+
+    if state.operation && state.operation.operation_id == id do
+      fn_name =
+        if state.operation.kind == :start_exclusion, do: :abort_exclusion, else: :abort_inclusion
+
+      send(state.owner, {:native_call, fn_name, []})
+      state.result
+    else
+      {:error, :busy}
+    end
+  end
+
+  def shutdown(controller) do
+    send(Agent.get(controller, & &1.owner), {:native_call, :shutdown, []})
+    GenServer.stop(controller)
   end
 
   def result(controller, result), do: Agent.update(controller, &%{&1 | result: result})
@@ -82,9 +189,12 @@ defmodule GrizzlyTest.ZwrapAPI do
   end
 
   def control(_controller, :idle, []), do: {:ok, <<1>>}
+  def control(_controller, :controller_role, []), do: {:ok, <<20, 1::16>>}
 
-  def control(_controller, :capabilities, []),
-    do: {:ok, <<4, 1::16, 160::16, 1, 2, 3, 4, 0x1FFF9::32>>}
+  def control(controller, :capabilities, []) do
+    {id, home} = Agent.get(controller, & &1.identity)
+    {:ok, <<5, id::16, 160::16, home::binary, 0xFFFF9::32>>}
+  end
 
   def control(controller, :application_info, []) do
     Agent.get(controller, fn state ->

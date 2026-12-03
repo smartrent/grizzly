@@ -17,7 +17,10 @@ defmodule Grizzly.Backends.ZwrapTest do
     Supervisor.stop(Grizzly.Supervisor)
 
     associations =
-      Path.join(System.tmp_dir!(), "grizzly-zwrap-assoc-#{System.unique_integer([:positive])}")
+      Path.join(
+        System.tmp_dir!(),
+        "grizzly-zwrap-assoc-#{System.pid()}-#{System.unique_integer([:positive])}"
+      )
 
     data_dir = associations <> "-data"
     File.mkdir_p!(data_dir)
@@ -636,10 +639,19 @@ defmodule Grizzly.Backends.ZwrapTest do
 
   test "native failure with an empty class list stays a terminal failure" do
     ref = make_ref()
-    entry = %{pid: self(), ref: ref, command: Commands.create!(:node_add, seq_number: 3)}
-    state = %{operations: %{inclusion: entry}}
+
+    entry = %{
+      pid: self(),
+      ref: ref,
+      operation_id: 1,
+      command: Commands.create!(:node_add, seq_number: 3)
+    }
+
+    state = %{operations: %{inclusion: entry}, path: :sys.get_state(Backend).path, fault: nil}
+    :ok = Backend.prepare_management(state, :inclusion)
 
     fields = %{
+      operation_id: 1,
       status: :failed,
       node_id: 0,
       properties1: 0,
@@ -650,7 +662,13 @@ defmodule Grizzly.Backends.ZwrapTest do
       command_class_bytes: []
     }
 
-    assert %{operations: %{}} = Management.handle_event(state, :inclusion_status, fields)
+    state = Management.handle_event(state, :inclusion_status, fields)
+    assert %{operations: %{inclusion: %{terminal: {:report, _}}}} = state
+    refute_receive {:backend_report, ^ref, _}
+
+    assert %{operations: %{}} =
+             Management.handle_event(state, :management_event, %{operation_id: 1, active: false})
+
     assert_receive {:backend_report, ^ref, command}
     assert Command.param!(command, :status) == :failed
     assert Command.param!(command, :node_id) == 0
@@ -660,6 +678,9 @@ defmodule Grizzly.Backends.ZwrapTest do
     assert :ok = Grizzly.Inclusions.add_node()
     assert :ok = Grizzly.Inclusions.add_node_stop()
     assert_receive {:native_call, :abort_inclusion, []}
+    refute_receive {:grizzly, :report, %Report{command: %{name: :node_add_status}}}, 30
+    assert Grizzly.inclusion_status() in [:node_add_stopping, :node_adding, :waiting_s2_keys]
+    emit_cancelled(c, :inclusion_status)
     assert_receive {:grizzly, :report, %Report{command: %{name: :node_add_status}}}
     :sys.get_state(Grizzly.InclusionServer)
     assert Grizzly.inclusion_status() == :idle
@@ -691,6 +712,63 @@ defmodule Grizzly.Backends.ZwrapTest do
     assert {:ok, %Report{command: %{name: :node_provisioning_report}}} = Task.await(task)
   end
 
+  test "failed reset preserves application data; confirmed late reset reconciles identity", %{
+    controller: c
+  } do
+    Grizzly.Storage.put(["reset_test"], :keep)
+    task = Task.async(fn -> Grizzly.Network.reset_controller(notify: false) end)
+    assert_receive {:native_call, :set_default, []}
+    API.emit(c, :set_default, %{result: :error, home_id: <<1, 2, 3, 4>>})
+    assert {:ok, %Report{command: failed}} = Task.await(task)
+    assert Command.param!(failed, :status) == :busy
+    assert Grizzly.Storage.get(["reset_test"]) == :keep
+
+    epoch = Backend.epoch()
+
+    assert {:ok, %Report{type: :timeout}} =
+             Grizzly.send_command(:gateway, :default_set, [seq_number: 1], timeout: 20)
+
+    assert_receive {:native_call, :set_default, []}
+    refute Backend.ready?()
+    assert Grizzly.Storage.get(["reset_test"]) == :keep
+    API.emit(c, :set_default, %{result: :success, home_id: <<5, 6, 7, 8>>})
+    assert Backend.ready?()
+    assert Backend.epoch() != epoch
+    assert Grizzly.home_id() == "05060708"
+    assert Grizzly.Storage.get(["reset_test"]) == nil
+  end
+
+  test "late management reports cannot complete another operation", %{controller: c} do
+    task = Task.async(fn -> Grizzly.Network.remove_failed_node(node_id: 2) end)
+    assert_receive {:native_call, :remove_failed_node, [2]}
+    old = :sys.get_state(Backend).operations.failed_remove.operation_id
+    API.emit(c, :failed_node_remove_status, %{result: :success, node_id: 2})
+    assert {:ok, %Report{command: %{name: :failed_node_remove_status}}} = Task.await(task)
+    task = Task.async(fn -> Grizzly.Network.remove_failed_node(node_id: 3) end)
+    assert_receive {:native_call, :remove_failed_node, [3]}
+    API.emit(c, :failed_node_remove_status, %{operation_id: old, result: :success, node_id: 2})
+    assert Task.yield(task, 30) == nil
+    assert {:error, :busy} = Backend.stop_native()
+    API.emit(c, :failed_node_remove_status, %{result: :error, node_id: 3})
+    assert {:ok, %Report{command: cmd}} = Task.await(task)
+    assert Command.param!(cmd, :node_id) == 3
+  end
+
+  test "uncertain destructive operation prevents automatic helper restart", %{controller: c} do
+    assert_receive {:zwrap_started, _}
+    task = Task.async(fn -> Grizzly.Network.reset_controller(notify: false) end)
+    assert_receive {:native_call, :set_default, []}
+    path = :sys.get_state(Backend).path <> ".host-transition"
+    assert File.exists?(path)
+    Process.exit(c, :kill)
+    assert {:error, :backend_down} = Task.await(task)
+    assert Backend.management_status().fault == :management_recovery_required
+    refute Backend.ready?()
+    assert File.exists?(path)
+    assert {:error, :busy} = Backend.start_native()
+    refute_receive {:zwrap_started, _}, 50
+  end
+
   test "unsupported operations return errors, never fall back to ZIP", %{controller: _c} do
     assert {:error, :unsupported_backend_operation} = Grizzly.send_binary(2, <<0, 1>>)
 
@@ -720,11 +798,11 @@ defmodule Grizzly.Backends.ZwrapTest do
 
     assert_receive {:native_call, :set_default, []}
     assert {:error, :busy} = Grizzly.Connection.send_command(:gateway, command, timeout: 10)
-    API.emit(c, :set_default, %{result: :success, home_id: <<0::32>>})
+    API.emit(c, :set_default, %{result: :success, home_id: <<1, 2, 3, 4>>})
     assert Backend.ready?()
     task = Task.async(fn -> Grizzly.Connection.send_command(:gateway, command) end)
     assert_receive {:native_call, :set_default, []}
-    API.emit(c, :set_default, %{result: :success, home_id: <<0::32>>})
+    API.emit(c, :set_default, %{result: :success, home_id: <<1, 2, 3, 4>>})
     assert {:ok, %Report{type: :command}} = Task.await(task)
   end
 
@@ -738,20 +816,27 @@ defmodule Grizzly.Backends.ZwrapTest do
     assert :ok = Grizzly.Inclusions.set_input_dsk(DSK.new(<<0::128>>))
     assert_receive {:native_call, :accept_unauthenticated_dsk, []}
     assert :ok = Grizzly.Inclusions.add_node_stop()
+    assert_receive {:native_call, :abort_inclusion, []}
+    refute_receive {:grizzly, :report, %Report{command: %{name: :node_add_status}}}, 30
+    emit_cancelled(c, :inclusion_status)
     assert_receive {:grizzly, :report, %Report{command: %{name: :node_add_status}}}
     :sys.get_state(Grizzly.InclusionServer)
     assert :ok = Grizzly.Inclusions.remove_node()
     assert :ok = Grizzly.Inclusions.remove_node_stop()
     assert_receive {:native_call, :abort_exclusion, []}
+    refute_receive {:grizzly, :report, %Report{command: %{name: :node_remove_status}}}, 30
+    emit_cancelled(c, :node_remove_status)
     assert_receive {:grizzly, :report, %Report{command: %{name: :node_remove_status}}}
     :sys.get_state(Grizzly.InclusionServer)
     assert Grizzly.inclusion_status() == :idle
   end
 
   test "rejecting S2 grants aborts the native inclusion and completes its original request", %{
-    controller: _c
+    controller: c
   } do
     assert :ok = Grizzly.Inclusions.add_node()
+    API.emit(c, :inclusion_keys_report, %{request_csa: false, requested_keys_mask: 4})
+    assert_receive {:grizzly, :report, %Report{command: %{name: :node_add_keys_report}}}
 
     command =
       Commands.create!(:node_add_keys_set,
@@ -763,6 +848,9 @@ defmodule Grizzly.Backends.ZwrapTest do
 
     assert {:ok, _ref} = AsyncConnection.send_command(1, command)
     assert_receive {:native_call, :abort_inclusion, []}
+    refute_receive {:grizzly, :report, %Report{command: %{name: :node_add_status}}}, 30
+    assert Grizzly.inclusion_status() in [:node_add_stopping, :node_adding, :waiting_s2_keys]
+    emit_cancelled(c, :inclusion_status)
     assert_receive {:grizzly, :report, %Report{command: %{name: :node_add_status}}}
     :sys.get_state(Grizzly.InclusionServer)
     assert Grizzly.inclusion_status() == :idle
@@ -1360,6 +1448,24 @@ defmodule Grizzly.Backends.ZwrapTest do
     assert {:ok, %Report{command: command}} = Task.await(task)
     assert Command.param!(command, :meta_extensions) == [network_status: {310, :included}]
   end
+
+  defp emit_cancelled(c, :inclusion_status) do
+    API.emit(c, :inclusion_status, %{
+      result: :error,
+      status: :failed,
+      node_id: 0,
+      cancelled: true,
+      properties1: 0,
+      properties2: 0,
+      basic_device_class: 0,
+      generic_device_class: 0,
+      specific_device_class: 0,
+      command_class_bytes: []
+    })
+  end
+
+  defp emit_cancelled(c, :node_remove_status),
+    do: API.emit(c, :node_remove_status, %{result: :error, node_id: 0, cancelled: true})
 
   defp await_inventory_retired(remaining \\ 100)
   defp await_inventory_retired(0), do: flunk("inventory operation did not retire")

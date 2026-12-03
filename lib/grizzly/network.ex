@@ -105,12 +105,22 @@ defmodule Grizzly.Network do
     # Changed timeout from 10s because doing a Z-Wave reset can take a few seconds longer than 10s.
     # 60s is more than enough time.
     case Grizzly.send_command(node_id, :default_set, [seq_number: seq_number], timeout: 60_000) do
-      {:ok, %Report{type: :command, status: :complete}} = response ->
-        Grizzly.Storage.delete_all()
-        associations_server = Keyword.get(opts, :associations_server, Grizzly.Associations)
+      {:ok,
+       %Report{
+         type: :command,
+         status: :complete,
+         command: %Command{name: :default_set_complete} = command
+       }} = response ->
+        if Command.param(command, :status) == :done do
+          # Native completion owns storage reconciliation even if the caller
+          # timed out. Legacy callers still clear on confirmed success here.
+          unless Grizzly.Backend.zwrap?(), do: Grizzly.Storage.delete_all()
+          associations_server = Keyword.get(opts, :associations_server, Grizzly.Associations)
 
-        if GenServer.whereis(associations_server),
-          do: Associations.delete_all(associations_server)
+          if GenServer.whereis(associations_server) != nil and
+               (not Grizzly.Backend.zwrap?() or associations_server != Grizzly.Associations),
+             do: Associations.delete_all(associations_server)
+        end
 
         response
 

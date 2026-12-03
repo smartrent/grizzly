@@ -265,6 +265,18 @@ defmodule Grizzly.Backends.ZwrapIntegrationTest do
       assert {:ok, %Report{command: after_reset}} = Grizzly.Network.get_node_ids()
       assert Command.param!(after_reset, :node_ids) == [controller_id]
       assert File.exists?(Path.join(dir, "resource_directory.db"))
+      await_idle(api, controller)
+      identity = Backend.identity()
+      monitor = Process.monitor(controller)
+      assert :ok = Backend.stop_native()
+      assert_receive {:DOWN, ^monitor, :process, ^controller, :normal}, 5_000
+      refute Grizzly.ready?()
+      assert :ok = Backend.start_native()
+      assert Backend.controller() != controller
+      assert Grizzly.ready?()
+      assert Map.drop(Backend.identity(), [:epoch]) == Map.drop(identity, [:epoch])
+      assert {:ok, %Report{command: restarted}} = Grizzly.Network.get_node_ids()
+      assert Command.param!(restarted, :node_ids) == [controller_id]
     end
   end
 

@@ -18,6 +18,11 @@ defmodule Grizzly.Backends.Zwrap.Directory do
 
   def journal(path), do: path <> ".host-maintenance"
 
+  @doc false
+  def pause(server \\ __MODULE__), do: GenServer.call(server, :pause)
+  @doc false
+  def resume(server \\ __MODULE__), do: GenServer.call(server, :resume)
+
   @doc "Read a coherent network/node/endpoint snapshot, including incomplete rows."
   def snapshot(server \\ __MODULE__) do
     transaction(server, :read, &read_snapshot/1)
@@ -109,43 +114,61 @@ defmodule Grizzly.Backends.Zwrap.Directory do
        api: Keyword.get(opts, :api, Zwrap),
        controller: Keyword.fetch!(opts, :controller),
        timeout: Keyword.get(opts, :timeout, 30_000),
-       active: nil
+       active: nil,
+       paused: false
      }}
   end
 
   @impl GenServer
+  def handle_call(:pause, _from, %{active: nil} = state),
+    do: {:reply, :ok, %{state | paused: true}}
+
+  def handle_call(:pause, _from, state), do: {:reply, {:error, :busy}, state}
+  def handle_call(:resume, _from, state), do: {:reply, :ok, %{state | paused: false}}
+
+  def handle_call({:transaction, _, _}, _from, %{paused: true} = state),
+    do: {:reply, {:error, :busy}, state}
+
+  def handle_call({:transaction, _, _, _}, _from, %{paused: true} = state),
+    do: {:reply, {:error, :busy}, state}
+
   def handle_call({:transaction, mode, fun}, from, state),
     do: handle_call({:transaction, mode, fun, :current}, from, state)
 
   def handle_call({:transaction, mode, fun, expected}, from, %{active: nil} = state) do
-    if File.exists?(journal(state.path)) do
-      {:reply, {:error, :recovery_required}, state}
-    else
-      parent = self()
-      ref = make_ref()
+    cond do
+      File.exists?(journal(state.path)) ->
+        {:reply, {:error, :recovery_required}, state}
 
-      {pid, worker_monitor} =
-        :erlang.spawn_opt(
-          fn ->
-            send(parent, {:transaction_result, ref, run(state, mode, fun, expected)})
-          end,
-          [:link, :monitor]
-        )
+      File.exists?(state.path <> ".host-transition") ->
+        {:reply, {:error, :busy}, state}
 
-      owner_monitor = Process.monitor(elem(from, 0))
-      timer = Process.send_after(self(), {:transaction_timeout, ref}, state.timeout)
+      true ->
+        parent = self()
+        ref = make_ref()
 
-      active = %{
-        ref: ref,
-        mode: mode,
-        pid: pid,
-        from: from,
-        worker_monitor: worker_monitor,
-        owner_monitor: owner_monitor,
-        timer: timer
-      }
+        {pid, worker_monitor} =
+          :erlang.spawn_opt(
+            fn ->
+              send(parent, {:transaction_result, ref, run(state, mode, fun, expected)})
+            end,
+            [:link, :monitor]
+          )
 
-      {:noreply, %{state | active: active}}
+        owner_monitor = Process.monitor(elem(from, 0))
+        timer = Process.send_after(self(), {:transaction_timeout, ref}, state.timeout)
+
+        active = %{
+          ref: ref,
+          mode: mode,
+          pid: pid,
+          from: from,
+          worker_monitor: worker_monitor,
+          owner_monitor: owner_monitor,
+          timer: timer
+        }
+
+        {:noreply, %{state | active: active}}
     end
   end
 
@@ -193,10 +216,15 @@ defmodule Grizzly.Backends.Zwrap.Directory do
 
     # A pinned observation must use the configured owner, not an arbitrary
     # helper supplied by the caller or a replacement after backend restart.
-    if expected == :current or expected == controller do
-      run_with_journal(state, controller, mode, fun)
-    else
-      {:error, :controller_changed}
+    cond do
+      is_nil(controller) ->
+        {:error, :backend_down}
+
+      expected == :current or expected == controller ->
+        run_with_journal(state, controller, mode, fun)
+
+      true ->
+        {:error, :controller_changed}
     end
   end
 

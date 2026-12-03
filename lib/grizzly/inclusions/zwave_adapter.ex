@@ -142,7 +142,7 @@ defmodule Grizzly.Inclusions.ZWaveAdapter do
 
     with {:ok, command_ref} <-
            AsyncConnection.send_command(state.controller_id, command, timeout: @inclusion_timeout) do
-      {:ok, %{state | command_ref: command_ref}}
+      {:ok, if(Grizzly.Backend.zwrap?(), do: state, else: %{state | command_ref: command_ref})}
     end
   end
 
@@ -162,7 +162,7 @@ defmodule Grizzly.Inclusions.ZWaveAdapter do
 
     with {:ok, command_ref} <-
            AsyncConnection.send_command(state.controller_id, command, timeout: @inclusion_timeout) do
-      {:ok, %{state | command_ref: command_ref}}
+      {:ok, if(Grizzly.Backend.zwrap?(), do: state, else: %{state | command_ref: command_ref})}
     end
   end
 
@@ -176,23 +176,26 @@ defmodule Grizzly.Inclusions.ZWaveAdapter do
              :dsk_input_set,
              :node_add_stopping
            ] do
-    {:ok, new_state} = add_node_stop(adapter_state)
-
-    {:node_add_stopping, new_state}
+    case add_node_stop(adapter_state) do
+      {:ok, new_state} -> {:node_add_stopping, new_state}
+      {:error, _} -> {state, adapter_state}
+    end
   end
 
   def handle_timeout(state, _command_ref, adapter_state)
       when state in [:node_removing, :node_remove_stopping] do
-    {:ok, new_state} = remove_node_stop(adapter_state)
-
-    {:node_remove_stopping, new_state}
+    case remove_node_stop(adapter_state) do
+      {:ok, new_state} -> {:node_remove_stopping, new_state}
+      {:error, _} -> {state, adapter_state}
+    end
   end
 
   def handle_timeout(state, _command_ref, adapter_state)
       when state in [:learn_mode, :learn_mode_stopping] do
-    {:ok, new_state} = learn_mode_stop(adapter_state)
-
-    {:learn_mode_stopping, new_state}
+    case learn_mode_stop(adapter_state) do
+      {:ok, new_state} -> {:learn_mode_stopping, new_state}
+      {:error, _} -> {state, adapter_state}
+    end
   end
 
   def handle_timeout(:idle, _command_ref, adapter_state) do

@@ -31,9 +31,14 @@ defmodule Grizzly.Backends.Zwrap.Receiver do
 
   defp process_frame(epoch, fields, state) do
     snapshot = Backend.receive_snapshot()
-    state = if state.epoch == epoch, do: state, else: %{state | epoch: epoch, sessions: %{}}
 
-    with true <- snapshot.controller == epoch,
+    state =
+      if state.epoch == snapshot.epoch,
+        do: state,
+        else: %{state | epoch: snapshot.epoch, sessions: %{}}
+
+    with true <-
+           snapshot.available? and snapshot.controller == epoch and fields.epoch == snapshot.epoch,
          :ok <- context(fields, snapshot.controller_id),
          {:ok, commands} <- normalize(fields.frame) do
       Enum.reduce(commands, state, &dispatch(&1, fields, snapshot, &2))

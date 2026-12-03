@@ -50,6 +50,7 @@ defmodule Grizzly.Backends.Zwrap.Connection do
              owner: owner,
              owner_monitor: owner_monitor,
              backend_monitor: Process.monitor(backend),
+             epoch: Backend.epoch(),
              requests: %{}
            }}
 
@@ -171,8 +172,13 @@ defmodule Grizzly.Backends.Zwrap.Connection do
 
   def handle_info({:backend_report, ref, command}, state) do
     case state.requests[ref] do
-      nil -> {:noreply, state}
-      entry -> apply_result(state, ref, Request.handle_command(entry.request, command))
+      nil ->
+        {:noreply, state}
+
+      entry ->
+        if Deadline.expired?(entry.opts),
+          do: handle_info({:timeout, ref}, state),
+          else: apply_result(state, ref, Request.handle_command(entry.request, command))
     end
   end
 
@@ -196,6 +202,30 @@ defmodule Grizzly.Backends.Zwrap.Connection do
         {:noreply, state}
     end
   end
+
+  def handle_info({:backend_stop_result, ref, command}, state) do
+    case state.requests[ref] do
+      nil ->
+        {:noreply, state}
+
+      entry ->
+        # The original operation's report is the public broadcast. This is
+        # the stop request's own reply, not a second observed RF operation.
+        case Request.handle_command(entry.request, command) do
+          {%Report{} = report, _} ->
+            deliver(entry.waiter, {:ok, report})
+            {:noreply, drop(state, ref)}
+
+          other ->
+            apply_result(state, ref, other)
+        end
+    end
+  end
+
+  def handle_info({:backend_epoch_changed, epoch, true}, state),
+    do: {:noreply, %{state | epoch: epoch}}
+
+  def handle_info({:backend_epoch_changed, _epoch, false}, state), do: {:stop, :normal, state}
 
   def handle_info({:backend_session, command}, state) do
     state = renew_session(state)
@@ -316,7 +346,7 @@ defmodule Grizzly.Backends.Zwrap.Connection do
       entry.request.source,
       entry.request.ref,
       entry.attempt,
-      entry.opts
+      Keyword.merge(entry.opts, backend_epoch: state.epoch, management_client: entry.waiter)
     )
   end
 
