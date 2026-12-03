@@ -186,3 +186,63 @@ private dependency was bypassed or replaced. No `.fw` image or device boot
 was accepted. Finish with normal authorized dependency/system retrieval,
 complete target build/assembly verification, and H0/H1 physical smoke on a
 fresh disposable radio/network. M2–M4 and production retirement remain open.
+
+## Macaw configuration/toolchain follow-up
+
+The firmware now takes its backend choice exclusively from `config/macaw.exs`
+(`zwave_backend = :zwrap` on the lab branch). Mix reads the target configuration
+before dependency convergence to choose the local dependency and build/lock
+paths. Grizzly as a dependency uses the consuming compile-time application
+configuration; standalone Grizzly test builds still support `GRIZZLY_BACKEND`.
+Other firmware targets and an explicit Macaw `:zipgateway` config retain the
+legacy graph. A later config mismatch is rejected. Neither an environment
+variable nor runtime configuration can override the Macaw choice.
+
+Zwrap also uses the Nerves-selected AArch64 compiler, archiver and staging
+sysroot, including the final Rust link. The normal firmware build no longer
+requires a separate toolchain path or explicit Cargo target export. Unknown
+automatic architectures and conflicting Rust targets fail rather than silently
+using host tools. Use the normal `MIX_TARGET=macaw MIX_ENV=prod mix deps.get`
+and `mix firmware` workflow with the separate native lock, or the recorded
+candidate script. The setup in the earlier Macaw preflight section is historical.
+
+Build-focused revalidation (not a repeat of the unchanged C simulator matrix)
+passed at `/tmp/macaw-config-validation.1hOWqy/final-build-validation`, exit 0,
+with identical before/after manifests for:
+
+| Repository | Revision |
+| --- | --- |
+| Grizzly | `2588f0ec7b3377cbe2116eeea2cda62393d0f915` |
+| Zwrap | `cfdc8c98e8fe66dde62c2db094e3b85cb5531597` |
+| Core | `91621724eb402bdd2cf46d4f20b26a5ebd25e0bd` |
+| SmartRent Hub | `ada5e6690100f487430005c65214306416310e03` |
+
+63 wrapper tests, 82 native Grizzly tests, 1,196 legacy tests and 53 doctests
+(six excluded), strict Credo, both production profiles and assembled releases
+passed. New consumer-build regression compiles both dependency graphs with
+intentionally conflicting standalone environment selectors. Macaw's native
+configuration/dependency preflight passed without any selector and with the
+opposite selector; a copied configuration changed to `:zipgateway` passed
+and an invalid selector failed. Other target configuration remained legacy.
+
+The first follow-up native test run exposed an existing scripted API ordering
+race: the fixture could expose a management start to the driver before
+publishing its active event, allowing retirement to be observed first. The
+failing-before fixture test is retained in `fixture-order-failing-before.log`.
+`2588f0e` serializes the fixture notifications on the Agent, matching the
+real wrapper's single-sender notification ordering. No runtime ownership
+rule was weakened; the focused 65-test run and final build validation passed.
+
+The new automatic cross-build path passed with the installed Nerves AArch64
+compiler and toolchain sysroot provided through the Nerves environment fields;
+`auto-cross-final-helper.json` records the same verified helper hash as the
+original explicit build. A conflicting host Rust target was rejected. A
+separate compilation using the installed RPi5 Nerves system staging sysroot
+also passed static ELF/ABI verification (`real-staging-helper.json`); this
+exercises the staging-sysroot plumbing, not Macaw system compatibility.
+
+The revised Macaw candidate script reached dependency retrieval with no
+backend, toolchain-root or Cargo-target override. It remains blocked by private
+Hex HTTP 401 (`macaw-firmware-preflight`, exit 1). Complete Macaw firmware
+assembly and hardware acceptance are still pending. All follow-up evidence
+is under `/tmp/macaw-config-validation.1hOWqy`.
