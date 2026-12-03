@@ -17,19 +17,22 @@ defmodule Grizzly.Node do
   @typedoc """
   Options to use when getting device info.
 
-  * `:force_update` - By default there is a cache managed by `zipgateway` that
-    tracks the device information. Sometimes that can get out of date, so you
-    can pass `[force_update: true]` to force the cache to update the device
-    info. By default this is `false`
+  * `:force_update` - Ask the controller backend to refresh the device's cached
+    information. By default this is `false`.
+  * `:max_age` - Maximum cache age as `2^n` minutes (`1..14`), `:infinity`
+    for cached-only, or `:force_update`. Defaults to five (32 minutes).
   """
-  @type info_opt() :: {:force_update, boolean()} | info_opt()
+  @type info_opt() :: {:force_update, boolean()} | {:max_age, 1..14 | :infinity | :force_update}
 
   @type opt() :: {:seq_number, integer()} | {:timeout, non_neg_integer()}
 
   @doc """
   Get the information for a node by its id
 
-  The response to this command is the `NodeInfoCachedReport` command
+  The response to this command is the `NodeInfoCachedReport` command.
+  With Zwrap, `:unknown` means the native directory has no information; it
+  does not prove that the NCP has no such member. Partial or unknown native
+  results do not replace previously completed application storage.
   """
   @spec get_info(ZWave.node_id() | VirtualDevices.id(), [info_opt() | opt()]) ::
           Grizzly.send_command_response()
@@ -65,7 +68,18 @@ defmodule Grizzly.Node do
 
     with {:ok, %Grizzly.Report{command: %Command{name: :node_info_cached_report} = cmd} = report} <-
            Grizzly.send_command(:gateway, :node_info_cached_get, params, send_command_opts) do
-      Grizzly.Storage.put_node_info(node_id, cmd)
+      if Grizzly.Backend.zwrap?() do
+        # Unknown/partial native cache data must not replace a prior completed
+        # interview. The native RD remains the interview owner.
+        if Command.param!(cmd, :status) == :ok do
+          Grizzly.Storage.put_node_info(Command.param!(cmd, :node_id), cmd,
+            overwrite_command_classes: true
+          )
+        end
+      else
+        Grizzly.Storage.put_node_info(node_id, cmd)
+      end
+
       {:ok, report}
     end
   end

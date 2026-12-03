@@ -235,10 +235,48 @@ defmodule Grizzly.Backends.ZwrapIntegrationTest do
 
       assert is_list(Grizzly.network_keys())
 
+      # Force the existing native interview, not a synthetic SQL state change.
+      dsk = <<2::128>>
+      assert {:ok, prior} = api.export_node_interview(controller, 2)
+      assert :ok = api.apply_node_interview(controller, Map.put(prior, :dsk, dsk))
+      assert {:ok, %Report{command: cached}} = Grizzly.Node.get_info(2, max_age: :infinity)
+      assert Command.param!(cached, :status) == :ok
+
+      assert {:ok, %Report{command: refreshed}} =
+               Grizzly.Node.get_info(2, force_update: true, timeout: 30_000)
+
+      assert Command.param!(refreshed, :status) == :ok
+      assert {:ok, %{dsk: ^dsk}} = api.export_node_interview(controller, 2)
+
+      assert :switch_binary in Grizzly.Storage.get_node_info(2).command_classes[
+               :non_secure_supported
+             ]
+
+      assert {:ok, %Report{command: before_reset}} = Grizzly.Network.get_node_ids()
+      assert Command.param!(before_reset, :node_ids) == Enum.sort([controller_id, 2])
+
+      # A completed NM report is not a proof that every native timer/callback
+      # has retired. Reset admission must still use the real idle predicate.
+      await_idle(api, controller)
+
       assert {:ok, %Report{command: %{name: :default_set_complete}}} =
                Grizzly.Network.reset_controller(notify: false)
 
+      assert {:ok, %Report{command: after_reset}} = Grizzly.Network.get_node_ids()
+      assert Command.param!(after_reset, :node_ids) == [controller_id]
       assert File.exists?(Path.join(dir, "resource_directory.db"))
+    end
+  end
+
+  defp await_idle(api, controller, remaining \\ 500)
+  defp await_idle(_, _, 0), do: flunk("native work did not drain before reset")
+
+  defp await_idle(api, controller, remaining) do
+    if api.control(controller, :idle, []) == {:ok, <<1>>} do
+      :ok
+    else
+      Process.sleep(20)
+      await_idle(api, controller, remaining - 1)
     end
   end
 end

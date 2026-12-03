@@ -20,13 +20,40 @@ defmodule Grizzly.Backends.Zwrap.Directory do
 
   @doc "Read a coherent network/node/endpoint snapshot, including incomplete rows."
   def snapshot(server \\ __MODULE__) do
-    transaction(server, :read, fn db ->
-      with {:ok, network} <- Database.select_one(db, "SELECT * FROM network"),
-           {:ok, nodes} <- Database.all_nodes(db),
-           {:ok, endpoints} <- Database.select_all(db, "SELECT * FROM endpoints") do
-        {:ok, %{network: network, nodes: nodes, endpoints: endpoints}}
-      end
-    end)
+    transaction(server, :read, &read_snapshot/1)
+  end
+
+  @doc false
+  # The backend must keep processing native notifications while the directory
+  # owns a lease. Pin the request to this helper, not a future replacement.
+  def request_snapshot(controller, selection, server \\ __MODULE__) do
+    fun = fn db -> read_snapshot(db, selection) end
+    :gen_server.send_request(server, {:transaction, :read, fun, controller})
+  end
+
+  defp read_snapshot(db, selection \\ :all) do
+    with {:ok, network} <- Database.select_one(db, "SELECT * FROM network"),
+         {:ok, nodes, endpoints} <- rows(db, selection) do
+      {:ok, %{network: network, nodes: nodes, endpoints: endpoints}}
+    end
+  end
+
+  defp rows(db, :all) do
+    with {:ok, nodes} <- Database.all_nodes(db),
+         {:ok, endpoints} <- Database.select_all(db, "SELECT * FROM endpoints") do
+      {:ok, nodes, endpoints}
+    end
+  end
+
+  defp rows(db, :nodes) do
+    with {:ok, nodes} <- Database.all_nodes(db), do: {:ok, nodes, []}
+  end
+
+  defp rows(db, {:node, id}) do
+    with {:ok, node} <- Database.get_node(db, id),
+         {:ok, endpoints} <- Database.get_node_endpoints(db, id) do
+      {:ok, List.wrap(node), endpoints}
+    end
   end
 
   def get_node(node_id, server \\ __MODULE__) do
@@ -87,7 +114,10 @@ defmodule Grizzly.Backends.Zwrap.Directory do
   end
 
   @impl GenServer
-  def handle_call({:transaction, mode, fun}, from, %{active: nil} = state) do
+  def handle_call({:transaction, mode, fun}, from, state),
+    do: handle_call({:transaction, mode, fun, :current}, from, state)
+
+  def handle_call({:transaction, mode, fun, expected}, from, %{active: nil} = state) do
     if File.exists?(journal(state.path)) do
       {:reply, {:error, :recovery_required}, state}
     else
@@ -97,7 +127,7 @@ defmodule Grizzly.Backends.Zwrap.Directory do
       {pid, worker_monitor} =
         :erlang.spawn_opt(
           fn ->
-            send(parent, {:transaction_result, ref, run(state, mode, fun)})
+            send(parent, {:transaction_result, ref, run(state, mode, fun, expected)})
           end,
           [:link, :monitor]
         )
@@ -119,7 +149,7 @@ defmodule Grizzly.Backends.Zwrap.Directory do
     end
   end
 
-  def handle_call({:transaction, _, _}, _from, state), do: {:reply, {:error, :busy}, state}
+  def handle_call({:transaction, _, _, _}, _from, state), do: {:reply, {:error, :busy}, state}
 
   @impl GenServer
   def handle_info({:transaction_result, ref, result}, %{active: %{ref: ref} = active} = state) do
@@ -157,16 +187,26 @@ defmodule Grizzly.Backends.Zwrap.Directory do
     %{state | active: nil}
   end
 
-  defp run(state, mode, fun) do
+  defp run(state, mode, fun, expected) do
+    controller =
+      if is_function(state.controller, 0), do: state.controller.(), else: state.controller
+
+    # A pinned observation must use the configured owner, not an arbitrary
+    # helper supplied by the caller or a replacement after backend restart.
+    if expected == :current or expected == controller do
+      run_with_journal(state, controller, mode, fun)
+    else
+      {:error, :controller_changed}
+    end
+  end
+
+  defp run_with_journal(state, controller, mode, fun) do
     path = journal(state.path)
 
     with {:ok, io} <- File.open(path, [:write, :exclusive, :binary]) do
       try do
         :ok = IO.binwrite(io, "v1 acquiring #{mode}\n")
         :ok = :file.sync(io)
-
-        controller =
-          if is_function(state.controller, 0), do: state.controller.(), else: state.controller
 
         case state.api.maintenance_acquire(controller) do
           {:ok, token} ->

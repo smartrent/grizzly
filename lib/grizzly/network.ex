@@ -27,7 +27,8 @@ defmodule Grizzly.Network do
   Just because a node id might be in the list does not mean the node is on the
   network. A device might have been reset or unpaired from the controller with
   out the controller knowing. However, in most use cases this shouldn't be an
-  issue.
+  issue. With Zwrap, the report comes from the NCP rather than the resource
+  directory; inspect `:status` (`:latest` or `:outdated`) for list freshness.
 
   Options
 
@@ -59,7 +60,7 @@ defmodule Grizzly.Network do
       {:ok, %Report{type: :command, status: :complete, command: node_id_list}} ->
         zwave_node_ids = Command.param!(node_id_list, :node_ids)
         virtual_node_ids = VirtualDevices.list_nodes()
-        {:ok, zwave_node_ids ++ virtual_node_ids}
+        {:ok, Enum.uniq(zwave_node_ids ++ virtual_node_ids)}
 
       {:ok, %Report{type: :timeout}} ->
         {:error, :timeout}
@@ -256,6 +257,13 @@ defmodule Grizzly.Network do
 
   @doc """
   Get the list of ids of all failed nodes.
+
+  With Zwrap this uses persisted resource-directory health and interview
+  facts, restricted to the most recent authoritative NCP membership sample.
+  Missing or incomplete health information is not a new failure decision.
+  Use `:failed_node_list_get` directly for separate operational, interview,
+  and unclassified ID lists. The query can return `:busy` or
+  `:inventory_outdated` instead of a misleading empty result.
   """
   @spec report_failed_node_ids([opt()]) :: {:ok, [Grizzly.ZWave.node_id()]} | {:error, atom}
   def report_failed_node_ids(opts \\ []) do

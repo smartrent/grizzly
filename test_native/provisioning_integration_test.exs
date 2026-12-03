@@ -34,7 +34,8 @@ defmodule Grizzly.NativeProvisioningIntegrationTest do
       fixture = json.load(source)
     fixture.update(controller_node_id=7, suc_node_id=7, rf_region=9)
     node = fixture['nodes'][0]
-    fixture['nodes'] = [dict(node, node_id=2), dict(node, node_id=310)]
+    fixture['nodes'] = [dict(node, node_id=id) for id in (2, 256, 4000)]
+    fixture['nodes'].append(dict(node, node_id=310, capability=64, online=False))
     with open(sys.argv[2], 'w') as output:
       json.dump(fixture, output)
     """
@@ -138,6 +139,130 @@ defmodule Grizzly.NativeProvisioningIntegrationTest do
     assert replacement != context.controller
     check_records(records, vendor)
     assert Backend.identity().controller_id == 7
+  end
+
+  test "public inventory distinguishes NCP membership from persisted interviews and endpoints",
+       %{controller: controller, opts: opts} do
+    alias Grizzly.Backends.Zwrap.Directory
+    alias Grizzly.Directory.Database
+
+    assert {:ok, %Report{command: list}} = Grizzly.Network.get_node_ids(seq_number: 99)
+    assert Command.param!(list, :controller_id) == 7
+    assert Command.param!(list, :status) == :latest
+    assert Command.param!(list, :seq_number) == 99
+    assert Command.param!(list, :node_ids) == [2, 7, 256, 310, 4000]
+
+    virtual =
+      Grizzly.VirtualDevices.add_device!({:virtual, 310}, Grizzly.VirtualDevices.Thermostat)
+
+    assert {:ok, [2, 7, 256, 310, 4000, ^virtual]} = Grizzly.all_node_ids()
+
+    # Persist a stale RD row (99), a probe failure on a sleeper (310),
+    # and an operational failure (2). None of these changes the NCP roster.
+    for {node, mode} <- [{2, 2}, {99, 2}, {256, 3}, {310, 4}] do
+      assert :ok =
+               Zwrap.apply_node_interview(controller, %{
+                 node_id: node,
+                 mode: mode,
+                 aggregated_endpoint_count: 1,
+                 endpoints: [
+                   %{endpoint_id: 0, endpoint_info: <<16, 1, 0x25, 0xEF, 0x20, 0xF1, 0, 0x86>>},
+                   %{endpoint_id: 1, endpoint_info: <<16, 1, 0x25>>},
+                   %{endpoint_id: 2, aggregation: <<1>>}
+                 ]
+               })
+    end
+
+    assert {:ok, :ok} =
+             Directory.transaction(Directory, :write, fn db ->
+               with :ok <-
+                      Database.execute(
+                        db,
+                        "UPDATE nodes SET mode=514,state=15 WHERE nodeid IN (2,99)",
+                        []
+                      ) do
+                 Database.execute(db, "UPDATE nodes SET state=14 WHERE nodeid IN (256,310)", [])
+               end
+             end)
+
+    assert {:ok, %Report{command: failed}} =
+             Grizzly.send_command(:gateway, :failed_node_list_get, seq_number: 3)
+
+    assert Command.param!(failed, :node_ids) == [2, 256]
+    assert Command.param!(failed, :operational_failed_node_ids) == [2]
+    assert Command.param!(failed, :interview_failed_node_ids) == [256]
+    assert Command.param!(failed, :unclassified_node_ids) == [310, 4000]
+    assert {:ok, [2, 256]} = Grizzly.Network.report_failed_node_ids()
+    assert {:ok, [2, 7, 256, 310, 4000, ^virtual]} = Grizzly.all_node_ids()
+    assert {:ok, %{id: 99}} = Directory.get_node(99)
+
+    assert {:ok, %Report{command: info}} = Grizzly.Node.get_info(310, max_age: :infinity)
+    assert Command.param!(info, :status) == :not_responding
+    assert Grizzly.Storage.get_node_info(310) == nil
+
+    assert {:error, :incomplete_node_info} = endpoint_count(310)
+    assert {:ok, :ok} = Directory.edit_node(310, %{state: 13})
+    check_endpoints()
+
+    assert {:ok, %Report{command: info}} = Grizzly.Node.get_info(310, max_age: :infinity)
+    assert Command.param!(info, :status) == :ok
+    assert %{command_classes: classes, listening?: false} = Grizzly.Storage.get_node_info(310)
+    assert classes[:secure_supported] == [:version]
+
+    assert {:ok, %Report{command: unknown}} = Grizzly.Node.get_info(98, max_age: :infinity)
+    assert Command.param!(unknown, :status) == :unknown
+    assert Grizzly.Storage.get_node_info(98) == nil
+    assert {:error, :node_not_in_directory} = endpoint_count(98)
+
+    refute_receive {:grizzly, :native_event,
+                    %{event: :tx_observation, fields: %{node_id: 310, stage: :started}}}
+
+    assert {:ok, %Report{command: own}} = Grizzly.Node.get_info(0, max_age: :infinity)
+    assert Command.param!(own, :node_id) == 7
+    assert Grizzly.Storage.get_node_info(0) == nil
+
+    :ok = Grizzly.VirtualDevices.remove_device(virtual)
+    for key <- Registry.keys(Grizzly.Events, self()), do: Registry.unregister(Grizzly.Events, key)
+    Supervisor.stop(Grizzly.Supervisor)
+    replacement = start_runtime(opts)
+    assert replacement != controller
+    assert {:ok, %Report{command: list}} = Grizzly.Network.get_node_ids()
+    assert Command.param!(list, :node_ids) == [2, 7, 256, 310, 4000]
+    assert {:ok, [2, 256]} = Grizzly.Network.report_failed_node_ids()
+    check_endpoints()
+  end
+
+  defp endpoint_count(node) do
+    Grizzly.send_command(:gateway, :network_management_multi_channel_end_point_get,
+      seq_number: 4,
+      node_id: node
+    )
+  end
+
+  defp endpoint_capability(node, endpoint) do
+    Grizzly.send_command(:gateway, :network_management_multi_channel_capability_get,
+      seq_number: 5,
+      node_id: node,
+      end_point: endpoint
+    )
+  end
+
+  defp check_endpoints() do
+    assert {:ok, %Report{command: count}} = endpoint_count(310)
+    assert Command.param!(count, :node_id) == 310
+    assert Command.param!(count, :individual_end_points) == 1
+    assert Command.param!(count, :aggregated_end_points) == 1
+    assert {:ok, %Report{command: root}} = endpoint_capability(310, 0)
+    assert Command.param!(root, :capabilities_known?)
+    assert Command.param!(root, :command_classes)[:non_secure_supported] == [:switch_binary]
+    assert Command.param!(root, :command_classes)[:non_secure_controlled] == [:basic]
+    assert Command.param!(root, :command_classes)[:secure_supported] == [:version]
+    assert {:ok, %Report{command: individual}} = endpoint_capability(310, 1)
+    assert Command.param!(individual, :command_classes)[:non_secure_supported] == [:switch_binary]
+    assert {:ok, %Report{command: aggregate}} = endpoint_capability(310, 2)
+    assert Command.param!(aggregate, :aggregated_members) == [1]
+    refute Command.param!(aggregate, :capabilities_known?)
+    assert {:error, :endpoint_not_found} = endpoint_capability(310, 3)
   end
 
   defp check_records(records, vendor) do

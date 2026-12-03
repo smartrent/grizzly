@@ -119,6 +119,19 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     assert :switch_binary in Command.param!(command, :command_classes)[:non_secure_supported]
     assert Backend.ready?()
     refute_receive {:grizzly, :report, %Report{command: %{name: :node_add_status}}}
+    await_idle(context.controller)
+    assert {:ok, [1, 2]} = Grizzly.all_node_ids()
+
+    post(context, "/api/network/learn", ~s({"index":0,"mode":"exclusion"}))
+    assert :ok = Grizzly.Inclusions.remove_node()
+
+    assert_receive {:grizzly, :report, %Report{command: %{name: :node_remove_status} = removed}},
+                   15_000
+
+    assert Command.param!(removed, :status) == :done
+    assert Command.param!(removed, :node_id) == 2
+    await_idle(context.controller)
+    assert {:ok, [1]} = Grizzly.all_node_ids()
   end
 
   @tag controller_id: 7

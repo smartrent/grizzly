@@ -19,21 +19,25 @@ defmodule Grizzly.Backends.ZwrapTest do
     associations =
       Path.join(System.tmp_dir!(), "grizzly-zwrap-assoc-#{System.unique_integer([:positive])}")
 
+    data_dir = associations <> "-data"
+    File.mkdir_p!(data_dir)
+
     opts =
       Keyword.merge(GrizzlyTest.Utils.default_options_args(),
         backend: :zwrap,
         associations_file: associations,
         serial_port: "/dev/test-controller",
         inclusion_handler: self(),
-        zwrap_options: [api: API, owner: self()]
+        zwrap_options: [api: API, owner: self(), data_dir: data_dir]
       )
 
     {:ok, supervisor} = Grizzly.Supervisor.start_link(opts)
     Process.unlink(supervisor)
 
     on_exit(fn ->
-      File.rm(associations)
       if pid = Process.whereis(Grizzly.Supervisor), do: Supervisor.stop(pid)
+      File.rm(associations)
+      File.rm_rf!(data_dir)
 
       {:ok, pid} =
         Grizzly.Supervisor.start_link(
@@ -59,6 +63,177 @@ defmodule Grizzly.Backends.ZwrapTest do
     assert Process.whereis(Grizzly.UnsolicitedServer) == nil
     assert Grizzly.Options.new().backend == :zwrap
     assert_raise ArgumentError, fn -> Grizzly.Options.new(backend: :unknown) end
+  end
+
+  test "inventory reports keep full node IDs, local identity and list freshness", %{controller: c} do
+    task = Task.async(fn -> Grizzly.Network.get_node_ids(seq_number: 19) end)
+    assert_receive {:native_call, :get_node_list, []}
+
+    API.emit(c, :node_list_report, %{
+      result: :success,
+      list_status: :no_guarantee,
+      controller_id: 1,
+      node_ids: [1, 232, 256, 4000]
+    })
+
+    assert {:ok, %Report{command: report}} = Task.await(task)
+    assert report.name == :node_list_report
+    assert Command.param!(report, :seq_number) == 19
+    assert Command.param!(report, :controller_id) == 1
+    assert Command.param!(report, :status) == :outdated
+    assert Command.param!(report, :node_ids) == [1, 232, 256, 4000]
+  end
+
+  test "node info age mapping, partial results and late callback ownership", %{controller: c} do
+    task = Task.async(fn -> Grizzly.Node.get_info(310, force_update: true, timeout: 100) end)
+    assert_receive {:native_call, :get_node_info, [310, 0]}
+    assert {:ok, %Report{type: :timeout}} = Task.await(task)
+    assert {:error, :busy} = Grizzly.Node.get_info(310, max_age: :infinity)
+    assert {:error, :busy} = Grizzly.Network.get_node_ids()
+
+    fields = %{
+      node_id: 310,
+      result: :error,
+      status: :not_responding,
+      age: 7,
+      capability: 0,
+      security: 0,
+      granted_keys_mask: 2,
+      basic_device_class: 4,
+      generic_device_class: 16,
+      specific_device_class: 1,
+      command_class_bytes: <<0x25, 0xF1, 0, 0x86>>
+    }
+
+    API.emit(c, :node_info_report, %{fields | node_id: 2})
+    assert Backend.ready?()
+    assert {:error, :busy} = Grizzly.Node.get_info(310, max_age: :infinity)
+    API.emit(c, :node_info_report, fields)
+    assert Backend.ready?()
+
+    task = Task.async(fn -> Grizzly.Node.get_info(310, max_age: :infinity) end)
+    assert_receive {:native_call, :get_node_info, [310, 15]}
+    API.emit(c, :node_info_report, fields)
+    assert {:ok, %Report{command: report}} = Task.await(task)
+    assert Command.param!(report, :status) == :not_responding
+    assert Command.param!(report, :age) == 7
+    assert Command.param!(report, :node_id) == 310
+    assert Command.param!(report, :command_classes)[:secure_supported] == [:version]
+    assert Grizzly.Storage.get_node_info(310) == nil
+
+    task = Task.async(fn -> Grizzly.Node.get_info(310, max_age: 4) end)
+    assert_receive {:native_call, :get_node_info, [310, 4]}
+    API.emit(c, :node_info_report, %{fields | status: :ok, result: :success})
+    assert {:ok, %Report{command: report}} = Task.await(task)
+    assert Command.param!(report, :status) == :ok
+    stored = Grizzly.Storage.get_node_info(310)
+    assert stored.command_classes[:secure_supported] == [:version]
+
+    task = Task.async(fn -> Grizzly.Node.get_info(310) end)
+    assert_receive {:native_call, :get_node_info, [310, 5]}
+    API.emit(c, :node_info_report, %{fields | status: :unknown, command_class_bytes: <<>>})
+    assert {:ok, %Report{command: report}} = Task.await(task)
+    assert Command.param!(report, :status) == :unknown
+    assert Grizzly.Storage.get_node_info(310) == stored
+  end
+
+  test "inventory errors are not empty successful reports", %{controller: c} do
+    for {fields, error} <- [
+          {%{result: :error, list_status: :unknown, controller_id: 1, node_ids: []},
+           :inventory_unavailable},
+          {%{result: :success, list_status: :latest_list, controller_id: 7, node_ids: [1, 7]},
+           :invalid_node_list},
+          {%{result: :success, list_status: :latest_list, controller_id: 1, node_ids: [1, 233]},
+           :invalid_node_list}
+        ] do
+      task = Task.async(fn -> Grizzly.Network.get_all_node_ids() end)
+      assert_receive {:native_call, :get_node_list, []}
+      API.emit(c, :node_list_report, fields)
+      assert {:error, ^error} = Task.await(task)
+    end
+
+    task = Task.async(fn -> Grizzly.Network.report_failed_node_ids() end)
+    assert_receive {:native_call, :get_node_list, []}
+
+    API.emit(c, :node_list_report, %{
+      result: :success,
+      list_status: :no_guarantee,
+      controller_id: 1,
+      node_ids: [1, 2]
+    })
+
+    assert {:error, :inventory_outdated} = Task.await(task)
+
+    task = Task.async(fn -> Grizzly.Network.report_failed_node_ids() end)
+    assert_receive {:native_call, :get_node_list, []}
+
+    API.emit(c, :node_list_report, %{
+      result: :success,
+      list_status: :latest_list,
+      controller_id: 1,
+      node_ids: [1, 2]
+    })
+
+    # The fixture refuses maintenance. The query may not read SQL anyway or
+    # replace unavailable failure facts with an empty list.
+    assert {:error, :busy} = Task.await(task)
+
+    assert {:error, :busy} =
+             Grizzly.send_command(:gateway, :network_management_multi_channel_end_point_get,
+               seq_number: 3,
+               node_id: 2
+             )
+
+    assert {:error, :invalid_endpoint} =
+             Grizzly.send_command(:gateway, :network_management_multi_channel_capability_get,
+               seq_number: 3,
+               node_id: 2,
+               end_point: 128
+             )
+
+    assert {:error, :invalid_max_age} = Grizzly.Node.get_info(2, max_age: 16)
+    assert {:error, :invalid_node_id} = Grizzly.Node.get_info(233)
+    assert :sys.get_state(Backend).operations == %{}
+    refute_receive {:native_call, :mailbox_submit, _}
+  end
+
+  test "directory reads keep the backend responsive and retire after logical timeout", %{
+    controller: c
+  } do
+    API.defer_maintenance(c)
+
+    task =
+      Task.async(fn ->
+        Grizzly.send_command(
+          :gateway,
+          :network_management_multi_channel_end_point_get,
+          [seq_number: 1, node_id: 2],
+          timeout: 100
+        )
+      end)
+
+    assert_receive {:maintenance_waiting, worker}
+    assert Backend.identity().controller_id == 1
+    assert {:ok, %Report{type: :timeout}} = Task.await(task)
+    assert {:error, :busy} = Grizzly.Network.get_node_ids()
+    assert {:error, :busy} = Grizzly.send_command(:gateway, :default_set, seq_number: 3)
+    send(worker, :continue_maintenance)
+
+    # The backend's asynchronous SQL request (not the original caller) owns the
+    # lease attempt. Wait for its actual reply before admitting the next query.
+    await_inventory_retired()
+    assert Backend.ready?()
+    task = Task.async(fn -> Grizzly.Network.get_node_ids() end)
+    assert_receive {:native_call, :get_node_list, []}
+
+    API.emit(c, :node_list_report, %{
+      controller_id: 1,
+      list_status: :latest_list,
+      result: :success,
+      node_ids: [1, 2]
+    })
+
+    assert {:ok, %Report{command: %{name: :node_list_report}}} = Task.await(task)
   end
 
   test "SET uses raw command-class bytes and native TX completion", %{controller: c} do
@@ -520,7 +695,7 @@ defmodule Grizzly.Backends.ZwrapTest do
     assert {:error, :unsupported_backend_operation} = Grizzly.send_binary(2, <<0, 1>>)
 
     assert {:error, :unsupported_backend_command} =
-             Grizzly.send_command(:gateway, :node_list_get, seq_number: 1)
+             Grizzly.send_command(:gateway, :learn_mode_set, seq_number: 1)
 
     assert {:error, :unsupported_backend_command} = Grizzly.Inclusions.learn_mode()
     :sys.get_state(Grizzly.InclusionServer)
@@ -1184,6 +1359,18 @@ defmodule Grizzly.Backends.ZwrapTest do
     API.emit(c, :provision_report, %{dsk: dsk.raw, tlv: <<0x6E, 4, 0, 1, 310::16>>})
     assert {:ok, %Report{command: command}} = Task.await(task)
     assert Command.param!(command, :meta_extensions) == [network_status: {310, :included}]
+  end
+
+  defp await_inventory_retired(remaining \\ 100)
+  defp await_inventory_retired(0), do: flunk("inventory operation did not retire")
+
+  defp await_inventory_retired(remaining) do
+    if :sys.get_state(Backend).operations == %{} do
+      :ok
+    else
+      Process.sleep(10)
+      await_inventory_retired(remaining - 1)
+    end
   end
 
   defp supervised(id, bytes), do: <<0x6C, 1, id, byte_size(bytes), bytes::binary>>

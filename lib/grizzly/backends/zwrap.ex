@@ -12,6 +12,7 @@ defmodule Grizzly.Backends.Zwrap do
   alias Grizzly.Backends.Zwrap.Connection, as: NativeConnection
   alias Grizzly.Backends.Zwrap.Deadline
   alias Grizzly.Backends.Zwrap.Directory
+  alias Grizzly.Backends.Zwrap.Inventory
   alias Grizzly.Backends.Zwrap.Management
   alias Grizzly.Backends.Zwrap.Receiver
   alias Grizzly.Backends.Zwrap.Statistics
@@ -455,7 +456,7 @@ defmodule Grizzly.Backends.Zwrap do
     {:noreply, Management.handle_event(state, event, fields)}
   end
 
-  def handle_info({:DOWN, monitor, :process, pid, _reason}, state) do
+  def handle_info({:DOWN, monitor, :process, pid, _reason} = message, state) do
     if state.monitors[pid] == monitor do
       refs = state.pending |> Enum.filter(&(&1.pid == pid)) |> Enum.map(& &1.ref)
       state = Enum.reduce(refs, state, &release_request(&2, pid, &1))
@@ -468,9 +469,11 @@ defmodule Grizzly.Backends.Zwrap do
            sessions: Map.delete(state.sessions, pid)
        }}
     else
-      {:noreply, state}
+      {:noreply, Inventory.handle_message(message, state)}
     end
   end
+
+  def handle_info(message, state), do: {:noreply, Inventory.handle_message(message, state)}
 
   @impl GenServer
   def terminate(_reason, state) do

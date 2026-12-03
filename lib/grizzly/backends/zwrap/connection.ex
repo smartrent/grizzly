@@ -176,6 +176,27 @@ defmodule Grizzly.Backends.Zwrap.Connection do
     end
   end
 
+  def handle_info({:backend_query_result, ref, attempt, result}, state) do
+    case state.requests[ref] do
+      %{attempt: ^attempt} = entry ->
+        if Deadline.expired?(entry.opts) do
+          handle_info({:timeout, ref}, state)
+        else
+          case result do
+            {:ok, command} ->
+              apply_result(state, ref, Request.handle_command(entry.request, command))
+
+            {:error, reason} ->
+              deliver(entry.waiter, {:error, reason})
+              {:noreply, drop(state, ref)}
+          end
+        end
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:backend_session, command}, state) do
     state = renew_session(state)
 

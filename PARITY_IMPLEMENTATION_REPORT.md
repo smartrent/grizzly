@@ -563,11 +563,20 @@ is missing. No package or group is complete merely because a unit test passed.
 - C04 implemented on host: add/learn public DSK and Grizzly report contracts.
 - C05 partial: native replacement initiation; stop/security/workflow parity.
 - C06 partial: native neighbor operation; complete controller-task tests.
-- C07 partial: cached inventory only; reconcile actual radio membership.
-- C08 partial: decoded flags only; failed-inventory task surface.
-- C09 partial: reads/edits/reload and protocol/timer/tracked-serial guards;
-  complete writer audit, refresh/recovery and cache semantics remain open.
-- C10 partial: endpoint snapshots; aggregates and validated multi-row edits.
+- C07 implemented on host: public NCP classic/LR inventory, actual local ID,
+  freshness, virtual merge, exclusion/reset/restart and incomplete RD coverage.
+- C08 partial: public persisted failure inventory with authoritative membership
+  filtering, separate operational/probe/unclassified facts and no sleeper
+  failure inference. Qualifying TX failure/recovery and sleeping health policy
+  remain open.
+- C09 partial: public native cached and forced-refresh reports, absolute logical
+  deadline and terminal ownership, completed-storage mirroring, DSK preservation
+  in the simulated refresh. Physical secure/sleeping refresh and broader
+  writer/recovery audit remain open.
+- C10 partial: public coordinated endpoint counts, capabilities and aggregate
+  membership, raw CC facts and incomplete-cache semantics. Richer validated
+  metadata-edit workflows and physical refresh remain open.
+  See `PARITY_INVENTORY_SLICE_REPORT.md` for the current implementation.
 - C11 partial: wrapper route primitives; Grizzly tasks and route validation.
 - C12 partial: host and native application-pipeline observations/counters;
   complete diagnostic facade, coverage and physical acceptance remain open.

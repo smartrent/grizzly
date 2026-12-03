@@ -144,6 +144,68 @@ it merely to make startup succeed. This is not an implemented automatic recovery
 workflow. Directory reload is not a general reload of keys, S2 SPAN or other
 native caches. Do not edit unrelated stores under that assumption.
 
+## Network inventory and cached inspection
+
+The native backend implements the existing public task surface:
+
+```elixir
+Grizzly.Network.get_node_ids()       # report with controller_id, status, node_ids
+Grizzly.all_node_ids()               # real membership + application virtual IDs
+Grizzly.failed_node_ids()            # cached failure facts, not a new RF probe
+Grizzly.node_info(310, max_age: :infinity)
+Grizzly.node_info(2, force_update: true, timeout: 30_000)
+Grizzly.send_command(:gateway, :network_management_multi_channel_end_point_get,
+  seq_number: 1, node_id: 310)
+Grizzly.send_command(:gateway, :network_management_multi_channel_capability_get,
+  seq_number: 2, node_id: 310, end_point: 0)
+```
+
+Membership comes from the upstream classic/LR NCP inventory, not SQLite. The
+report preserves full IDs and the actual controller ID. Native `:latest_list`
+and `:no_guarantee` map to `:latest` and `:outdated`; use the detailed report
+rather than the list-only convenience function when freshness matters. Virtual
+IDs are merged only by the all-nodes facade. No stale-cache pruning, storage
+deletion or RF operation is inferred from an inventory query.
+
+Failed inventory intersects a latest NCP list with a subsequent coordinated
+resource-directory observation (two observations, not a single atomic RF
+snapshot). The detailed `:failed_node_list_report` distinguishes
+`:operational_failed_node_ids` (failing state **and** failed flag),
+`:interview_failed_node_ids` (failed probes on listening/FLiRS nodes), and
+`:unclassified_node_ids` (missing/incomplete/ambiguous facts). Deleted rows,
+the controller and stale nonmembers are excluded from the failure list. A
+normal sleeping node is not deemed failing based on an incomplete interview or
+one mailbox timeout. This does not implement a new TX/missed-wake health policy;
+the existing native persisted decisions are reported as such. An outdated list
+returns `{:error, :inventory_outdated}`; unavailable maintenance returns an
+error, never an empty successful failure list.
+
+Node information uses the existing native NM cached/refresh operation. Ages
+`:force_update`, `1..14`, and `:infinity` map to native values 0, 1–14 and 15.
+Local node ID 0 (or `:gateway`) selects the real controller. The report retains
+native status, logarithmic age, protocol capability/security bytes, granted-key
+mask and raw CC bytes alongside the decoded Grizzly fields. A partial or
+unknown cache entry is not evidence of nonmembership and does not overwrite
+completed Grizzly storage. The native operation, not the host, owns interview
+scheduling. Cached reads may query NCP protocol information but do not initiate
+a new device interview. Forced refresh can be deferred, busy or incomplete.
+
+Endpoint counts and capabilities are cached SQL observations, not promises of
+current live topology. Counts exclude root endpoint 0 and distinguish aggregates.
+Capability reports retain raw `:endpoint_info`, `:aggregated_members` (a list
+of IDs, not a mask), `:capabilities_known?`, `:cache_state`, `:endpoint_state`
+and native `:last_update` (not an epoch timestamp). An aggregate may have
+members without discovered classes. Incomplete enumeration, missing cache rows
+and missing endpoints are distinguishable errors. Use node-info refresh for an
+explicit attempt to rediscover the node. Read windows select only the relevant
+rows, execute asynchronously relative to the backend, and retain the existing
+lease/journal contract. They do not wake a sleeping device or mutate metadata.
+
+Only one inventory operation is reserved at a time; its native callback or SQL
+reply retires the slot even after a logical timeout. Other local management
+requests can return `:busy` until retirement. Do not concurrently submit the
+same context-free NM queries through direct Zwrap calls behind Grizzly's back.
+
 ## Direct wrapper operations
 
 ```elixir

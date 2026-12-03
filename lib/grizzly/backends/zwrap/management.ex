@@ -2,6 +2,7 @@ defmodule Grizzly.Backends.Zwrap.Management do
   @moduledoc false
 
   alias Grizzly.Backends.Zwrap.Capabilities
+  alias Grizzly.Backends.Zwrap.Inventory
   alias Grizzly.ZWave.Command
   alias Grizzly.ZWave.CommandClasses
   alias Grizzly.ZWave.CommandClasses.NodeProvisioning
@@ -26,10 +27,18 @@ defmodule Grizzly.Backends.Zwrap.Management do
   end
 
   def submit(state, entry) do
-    if Command.param(entry.command, :tx_opt, :explore) != :explore do
-      {:error, :unsupported_backend_option}
-    else
-      dispatch(entry.command.name, state, entry)
+    cond do
+      Command.param(entry.command, :tx_opt, :explore) != :explore ->
+        {:error, :unsupported_backend_option}
+
+      Inventory.pending?(state) ->
+        {:error, :busy}
+
+      Inventory.query?(entry.command.name) ->
+        Inventory.submit(state, entry)
+
+      true ->
+        dispatch(entry.command.name, state, entry)
     end
   rescue
     _error in [ArgumentError, FunctionClauseError, MatchError, KeyError] ->
@@ -299,6 +308,9 @@ defmodule Grizzly.Backends.Zwrap.Management do
         fields,
         remaining_count: fields.remaining
       )
+
+  def handle_event(state, event, fields) when event in [:node_list_report, :node_info_report],
+    do: Inventory.handle_event(state, event, fields)
 
   def handle_event(state, _event, _fields), do: state
 

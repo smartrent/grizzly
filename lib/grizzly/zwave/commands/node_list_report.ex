@@ -5,8 +5,6 @@ defmodule Grizzly.ZWave.Commands.NodeListReport do
 
   @behaviour Grizzly.ZWave.Command
 
-  import Bitwise
-
   alias Grizzly.ZWave.Command
   alias Grizzly.ZWave.DecodeError
   alias Grizzly.ZWave.NodeIdList
@@ -42,8 +40,12 @@ defmodule Grizzly.ZWave.Commands.NodeListReport do
   end
 
   defp encode_node_ids(node_ids) do
-    mask_bit = node_id_mask(node_ids)
-    <<mask_bit::little-29-unit(8)>>
+    unless Enum.all?(node_ids, &(&1 in 1..232 or &1 in 256..4000)) do
+      raise ArgumentError, "invalid network node ID"
+    end
+
+    # Preserve the original classic-only layout, but never truncate LR IDs.
+    NodeIdList.to_binary(node_ids, extended: Enum.any?(node_ids, &(&1 >= 256)))
   end
 
   defp encode_status(:latest), do: 0x00
@@ -56,15 +58,11 @@ defmodule Grizzly.ZWave.Commands.NodeListReport do
     do: {:error, %DecodeError{value: byte, param: :status, command: :node_list_report}}
 
   defp encode_controller_id(:unknown), do: 0x00
-  defp encode_controller_id(byte), do: byte
+  defp encode_controller_id(byte) when byte in 0..232, do: byte
+
+  defp encode_controller_id(_),
+    do: raise(ArgumentError, "controller ID has no classic wire representation")
 
   defp decode_controller_id(0x00), do: :unknown
   defp decode_controller_id(controller_id), do: controller_id
-
-  defp node_id_mask(node_ids) do
-    Enum.reduce(node_ids, 0, fn node_id, mask ->
-      mask_bit = 0 ||| 1 <<< (node_id - 1)
-      mask ||| mask_bit
-    end)
-  end
 end

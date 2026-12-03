@@ -69,7 +69,8 @@ defmodule Grizzly.Directory.Database do
           state: node_state(),
           version_capabilities: [{version_capability(), boolean()}],
           basic_device_class: DeviceClasses.basic_device_class() | nil,
-          wake_up_interval: non_neg_integer() | nil
+          wake_up_interval: non_neg_integer() | nil,
+          aggregated_endpoint_count: non_neg_integer() | nil
         }
 
   @type endpoint :: %{
@@ -334,12 +335,14 @@ defmodule Grizzly.Directory.Database do
       version_capabilities:
         decode_version_capabilities(node["node_version_cap_and_zwave_sw"] || 0),
       basic_device_class: DeviceClasses.decode_basic(node["nodeType"] || 0),
-      wake_up_interval: node["wakeUp_interval"]
+      wake_up_interval: node["wakeUp_interval"],
+      aggregated_endpoint_count: node["nAggEndpoints"]
     }
   end
 
+  @doc false
   @spec decode_endpoint_record(map()) :: endpoint()
-  defp decode_endpoint_record(endpoint) do
+  def decode_endpoint_record(endpoint) do
     {generic_class, specific_class, command_classes} =
       case endpoint["info"] do
         <<generic, specific, command_classes::binary>> ->

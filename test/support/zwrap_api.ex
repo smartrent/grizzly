@@ -64,7 +64,23 @@ defmodule GrizzlyTest.ZwrapAPI do
 
   def keys(controller, keys), do: Agent.update(controller, &Map.put(&1, :keys, keys))
 
-  def maintenance_acquire(_controller), do: {:error, :busy}
+  def defer_maintenance(controller),
+    do: Agent.update(controller, &Map.put(&1, :defer_maintenance, true))
+
+  def maintenance_acquire(controller) do
+    state = Agent.get(controller, & &1)
+
+    if state[:defer_maintenance] do
+      send(state.owner, {:maintenance_waiting, self()})
+
+      receive do
+        :continue_maintenance -> :ok
+      end
+    end
+
+    {:error, :busy}
+  end
+
   def control(_controller, :idle, []), do: {:ok, <<1>>}
 
   def control(_controller, :capabilities, []),
@@ -133,7 +149,9 @@ defmodule GrizzlyTest.ZwrapAPI do
         add_provision: 3,
         delete_provision: 2,
         get_provision: 2,
-        iter_get_provision: 3
+        iter_get_provision: 3,
+        get_node_list: 1,
+        get_node_info: 3
       ] do
     args = Macro.generate_arguments(arity - 1, __MODULE__)
 

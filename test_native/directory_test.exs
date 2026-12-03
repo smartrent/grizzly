@@ -73,6 +73,22 @@ defmodule Grizzly.NativeDirectoryTest do
              )
   end
 
+  test "asynchronous snapshots cannot select another helper", %{directory: directory, path: path} do
+    request = Directory.request_snapshot(:different_helper, :nodes, directory)
+    assert {:reply, {:error, :controller_changed}} = :gen_server.wait_response(request, 1_000)
+    refute_receive {:acquired, _}
+    refute File.exists?(Directory.journal(path))
+
+    request = Directory.request_snapshot(self(), {:node, 256}, directory)
+
+    assert {:reply, {:ok, %{network: %{"nodeid" => 7}, nodes: [%{id: 256}], endpoints: rows}}} =
+             :gen_server.wait_response(request, 1_000)
+
+    assert Enum.map(rows, & &1["endpointid"]) == [0, 1]
+    assert_receive {:acquired, _}
+    assert_receive {:released, 42, false}
+  end
+
   test "SQL failure rolls back every row and releases without reload", %{directory: directory} do
     assert {:error, :intentional} =
              Directory.transaction(directory, :write, fn db ->
