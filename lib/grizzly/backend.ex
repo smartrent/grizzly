@@ -2,8 +2,14 @@ defmodule Grizzly.Backend do
   @moduledoc "The backend fixed into this build. Runtime selection/fallback is forbidden."
 
   @backend Application.compile_env(:grizzly, :backend, :zipgateway)
-  if @backend != Mix.Project.config()[:grizzly_backend],
-    do: raise(ArgumentError, "application backend differs from GRIZZLY_BACKEND build profile")
+  if @backend != Mix.Project.config()[:grizzly_backend] do
+    raise(
+      ArgumentError,
+      "configured Grizzly backend #{@backend} differs from Mix build profile " <>
+        inspect(Mix.Project.config()[:grizzly_backend]) <>
+        "; select the backend before resolving dependencies and rebuild"
+    )
+  end
 
   unless @backend in [:zipgateway, :zwrap], do: raise(ArgumentError, "invalid compiled backend")
 

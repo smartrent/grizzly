@@ -27,6 +27,21 @@ for profile in zipgateway zwrap; do
   # Even a conflicting standalone selector must not override consuming config.
   export GRIZZLY_BACKEND=$opposite MIX_BUILD_PATH="$WORK/build-$profile"
   printf 'import Config\nconfig :grizzly, :backend, :%s\n' "$profile" > config/config.exs
+  # Reproduce a dependency project opened before loadconfig. Reopening Mix's
+  # cached module after config load must recompute, not freeze the old backend.
+  elixir -e "
+    Mix.start()
+    Code.require_file(\"mix.exs\")
+    path = System.fetch_env!(\"TEST_GRIZZLY_PATH\")
+    Mix.Project.in_project(:grizzly, path, fn _ ->
+      :zipgateway = Mix.Project.config()[:grizzly_backend]
+    end)
+    Mix.Task.run(\"loadconfig\")
+    Mix.Project.clear_deps_cache()
+    Mix.Project.in_project(:grizzly, path, fn _ ->
+      :$profile = Mix.Project.config()[:grizzly_backend]
+    end)
+  "
   mix deps.get
   mix compile --warnings-as-errors
   mix run --no-start -e "

@@ -4,38 +4,50 @@ defmodule Grizzly.MixProject do
   use Mix.Project
 
   @version "9.1.5"
-  # When loaded as a dependency, the consuming application's compile-time
-  # config is already loaded by Mix. Its choice governs the dependency graph
-  # as well as the compiled runtime. Keep the env selector for standalone tests.
-  @backend (if Mix.Project.get() do
-              Application.compile_env(:grizzly, :backend, :zipgateway)
-            else
-              case System.get_env("GRIZZLY_BACKEND", "zipgateway") do
-                "zipgateway" -> :zipgateway
-                "zwrap" -> :zwrap
-                other -> raise "Invalid GRIZZLY_BACKEND: #{inspect(other)}"
-              end
-            end)
+  # Mix caches the dependency's project module. Resolve the backend every time
+  # project/0 is evaluated instead of freezing an early pre-config discovery
+  # into the module. Consuming config is authoritative over the standalone env.
+  defp backend!() do
+    backend =
+      case Application.fetch_env(:grizzly, :backend) do
+        {:ok, backend} ->
+          backend
 
-  unless @backend in [:zipgateway, :zwrap],
-    do: raise(ArgumentError, "invalid configured Grizzly backend: #{inspect(@backend)}")
+        :error ->
+          if Mix.Project.get() in [nil, __MODULE__], do: standalone_backend!(), else: :zipgateway
+      end
+
+    if backend in [:zipgateway, :zwrap],
+      do: backend,
+      else: raise(ArgumentError, "invalid configured Grizzly backend: #{inspect(backend)}")
+  end
+
+  defp standalone_backend!() do
+    case System.get_env("GRIZZLY_BACKEND", "zipgateway") do
+      "zipgateway" -> :zipgateway
+      "zwrap" -> :zwrap
+      other -> raise "Invalid GRIZZLY_BACKEND: #{inspect(other)}"
+    end
+  end
 
   def project() do
+    backend = backend!()
+
     [
       app: :grizzly,
-      grizzly_backend: @backend,
+      grizzly_backend: backend,
       version: @version,
       build_path:
         if(Mix.target() == :host,
-          do: "_build/#{@backend}",
-          else: "_build/#{@backend}/#{Mix.target()}"
+          do: "_build/#{backend}",
+          else: "_build/#{backend}/#{Mix.target()}"
         ),
-      test_paths: if(@backend == :zwrap, do: ["test_native"], else: ["test"]),
+      test_paths: if(backend == :zwrap, do: ["test_native"], else: ["test"]),
       elixir: "~> 1.16",
-      elixirc_paths: Grizzly.BuildProfile.sources(@backend, Mix.env()),
+      elixirc_paths: Grizzly.BuildProfile.sources(backend, Mix.env()),
       compilers: Mix.compilers() ++ [:grizzly_artifacts],
       start_permanent: Mix.env() == :prod,
-      deps: deps(),
+      deps: deps(backend),
       dialyzer: dialyzer(),
       description: description(),
       package: package(),
@@ -50,7 +62,8 @@ defmodule Grizzly.MixProject do
   def application() do
     [
       extra_applications:
-        [:logger, :crypto, :sasl] ++ if(@backend == :zipgateway, do: [:ssl], else: [])
+        [:logger, :crypto, :sasl] ++
+          if(Mix.Project.config()[:grizzly_backend] == :zipgateway, do: [:ssl], else: [])
     ]
   end
 
@@ -60,7 +73,7 @@ defmodule Grizzly.MixProject do
     ]
   end
 
-  defp deps() do
+  defp deps(backend) do
     [
       # Opt in locally; downstream applications can supply their own :zwrap dependency.
       {:alarmist, "~> 0.4", only: [:test]},
@@ -81,29 +94,21 @@ defmodule Grizzly.MixProject do
       {:sweet_xml, "~> 0.7", only: [:dev, :test]},
       {:telemetry_registry, "~> 0.3"},
       {:telemetry, "~> 0.4.3 or ~> 1.0"}
-    ] ++ backend_deps()
+    ] ++ backend_deps(backend)
   end
 
-  defp backend_deps() do
-    if @backend == :zipgateway do
-      [
-        {:beam_notify, "~> 1.0 or ~> 0.2.0"},
-        {:ctr_drbg, "~> 0.1"},
-        {:muontrap, "~> 2.0 or ~> 1.0"},
-        {:thousand_island, "~> 1.3"}
-      ]
-    else
-      zwrap_dep()
-    end
+  defp backend_deps(:zipgateway) do
+    [
+      {:beam_notify, "~> 1.0 or ~> 0.2.0"},
+      {:ctr_drbg, "~> 0.1"},
+      {:muontrap, "~> 2.0 or ~> 1.0"},
+      {:thousand_island, "~> 1.3"}
+    ]
   end
 
-  defp zwrap_dep() do
-    if @backend == :zwrap do
-      path = System.get_env("GRIZZLY_ZWRAP_PATH") || "../zwrap-rust"
-      [{:zwrap, path: Path.expand(path)}]
-    else
-      []
-    end
+  defp backend_deps(:zwrap) do
+    path = System.get_env("GRIZZLY_ZWRAP_PATH") || "../zwrap-rust"
+    [{:zwrap, path: Path.expand(path)}]
   end
 
   defp dialyzer() do
