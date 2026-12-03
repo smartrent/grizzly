@@ -284,3 +284,65 @@ Grizzly's fix is `148f93c`, firmware's is `a17438e2`; wrapper/core runtime bytes
 are unchanged. The firmware's preceding mise update `c76b0c3f` pins Elixir
 1.19.5-otp-28 with OTP 28.5.0.9 and a regenerated lockfile. Complete target boot
 and physical acceptance remain pending.
+
+## First Macaw boot: Piston readiness compatibility
+
+The user assembled and booted the native firmware on Macaw. The reported
+logs show native HubCore startup followed by repeated Flutter gRPC
+`UNAVAILABLE: Piston not ready`, even after Piston time synchronization.
+This is a real consuming-application compatibility gap, not evidence of a
+Flutter transport failure. Piston 2.5.3's `Controller.init/1` queries
+`Grizzly.zipgateway_ready?/0`, which remains deliberately false in a native
+build. Native initialization precedes Piston subscription, so Piston can
+miss the one-time readiness event and never begin device recovery.
+
+Simply replaying that event or aliasing the old readiness function would
+also activate the old connected path's empty-network ZIPGateway reset
+workaround and Version-v3 SDK query. The fix belongs in Piston. The available
+Piston checkout is older (2.4.4) and retrieving the required source remotely
+was not possible in this environment. The Hub native profile temporarily pins
+2.5.3 and applies the tracked, exact-source readiness overlay at build time:
+SmartRent Hub commit `99cfc784c30a2aadfc87c6e4958a95f09c92ace7`.
+The helper validates original/patched SHA-256, applies only to the native
+fetched dependency, rejects unexpected source edits, and invalidates old
+compiled artifacts. The legacy dependency tree is unmodified.
+
+The patched Piston startup observes real `Grizzly.ready?/0`, waits for its
+required recovery services, verifies key metadata availability and controller
+identity, waits for the completed own-node description and latest NCP
+membership, and initiates normal device-service recovery. It does not perform
+the legacy automatic reset or fabricate recovery or SDK version facts.
+Piston 2.5.3's existing node-1 identity assumption is explicitly guarded;
+non-1 controller support and general reconnect/recovery remain open.
+The Macaw gRPC readiness gate still requires actual Piston and thermostat
+recovery; no bypass or fabricated ready event is used.
+
+Accepted focused evidence: `/tmp/macaw-piston-ready.OTRoTO/final-validation`.
+The initial regression against the unpatched actual Piston source reproduced
+the missing readiness transition. Five final fixture tests pass (late
+subscription/service startup order, outdated membership, incomplete local
+interview, unavailable key metadata, wrong controller identity), with exact
+patch application/idempotence/invalid-source checks. The copied legacy
+configuration leaves original Piston source unchanged. The actual native
+Mix dependency check marks prior Piston BEAMs stale.
+
+A separate host integration smoke compiled the patched Piston modules with
+zero warnings against the downloaded firmware dependency BEAMs. It started
+the actual Piston Controller, Hub, worklist, registries, network healer and
+controller device services using the host Grizzly release libraries and the
+real native helper connected to a controller-only fake NCP. Only the platform
+clock service was simulated (unsynchronized); no real hardware, cloud
+management or scheduled healing services were exercised. Native identity
+remained unchanged, no automatic reset event was observed, and both
+`Piston.Hub.hub_ready?()` and local `DeviceRegistry.ready?(1)` became true.
+The smoke recipe, logs, source manifests and exact fetched-source/lock hashes
+are retained in the accepted directory; earlier fixture/harness setup failures
+remain in its parent. The core/wrapper/Grizzly runtime was unchanged by this
+firmware-only repair; this is not a new full matrix or physical acceptance.
+
+The user must rebuild the normal Macaw firmware and verify actual Piston and
+virtual thermostat readiness. See the updated firmware `ZWAVE_MACAW_BRINGUP.md`
+for boot messages and read-only IEx checks. Do not reset the network, bypass
+readiness, or remove a recovery journal to force the UI to start. Move the
+readiness changes into the authoritative Piston repository and remove the
+temporary overlay when the corresponding release is available.
