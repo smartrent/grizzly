@@ -1,5 +1,17 @@
 # Cross-repository parity implementation report
 
+> Commit checkpoint: This is a historical planning/validation record. The
+> implementation is now committed; see [PARITY_COMMIT_CHECKPOINT.md](PARITY_COMMIT_CHECKPOINT.md)
+> for commit order, companion ABI dependencies and evidence limits. Base HEADs,
+> dirty-tree manifests and "no commits" statements below describe their capture
+> time, not the current checkout.
+
+> **Current native mailbox/history checkpoint:** the real upstream
+> `origin/SRDC-6988-EU_LR` commit chain now precedes all distinct local core
+> commits. The Elixir mailbox is removed, and the wrapper/core use ABI 4.
+> See `PARITY_NATIVE_MAILBOX_MIGRATION_REPORT.md`. Sections below are historical
+> for their validation-time source, including the parked application slice.
+
 ## Status
 
 This is a **partial implementation**, not completion of the entire plan.
@@ -9,6 +21,177 @@ ZIPGateway retirement has not been authorized or performed.
 
 Plan: `PARITY_IMPLEMENTATION_PLAN.md`. The same plan and this report are copied
 into all three worktrees. The Grizzly copies are canonical.
+
+## Upstream mailbox/rebase — accepted host checkpoint
+
+`PARITY_NATIVE_MAILBOX_MIGRATION_REPORT.md` records the accepted final full
+host matrix, failed reduced-node inventory reproduction and repair, and exact
+tested revisions. All 11 strict C sanitizer runs, normal/address-only-ASan
+fake-NCP (55 discovered each, one reduced-build skip), two reduced-node
+controller integrations, 37 Rust tests, 62 wrapper tests, 72 native Grizzly
+tests and 1,192 legacy tests + 53 doctests passed as recorded there. Both
+compiled production releases passed. The upstream native mailbox is the sole
+scheduler; the Elixir-owned mailbox sections below remain historical. The core
+branch retains actual `origin/SRDC-6988-EU_LR` ancestry. This closes the current
+migration host-validation gate, not the rest of task parity or RF/target gates.
+
+## Controller application capabilities — current working tree
+
+See `PARITY_APPLICATION_SLICE_PLAN.md` and `PARITY_APPLICATION_SLICE_REPORT.md`.
+The bounded C15/C17/P13 follow-on adds checked normal PAN NIF publication and
+inspection, a fixed host Version v1 / explicit Manufacturer Specific v1 profile,
+local/RF query consistency, and corrected association report/mutation semantics.
+Z-Wave Plus, full association advertisement and asynchronous Supervision remain
+open. No ABI-layout/store-format or backend-selection change. The preceding
+reliability slice is now committed (Grizzly 84217a6, wrapper 70fc643, core
+6f4a3ec); validation-time details below remain historical.
+
+## SmartStart/S2 reliability follow-on — committed checkpoint
+
+See `PARITY_RELIABILITY_SLICE_PLAN.md` and `PARITY_RELIABILITY_SLICE_REPORT.md`.
+This slice fixes a captured LR timeout caused by simulator S2 sender-sequence
+reuse, adds busy-before-reset admission, generation-scoped SmartStart timers,
+peer-close handling and retained per-test evidence. Deterministic regressions
+establish these causes; unavailable historical failure logs cannot all be
+attributed or waived. No
+ABI/store-format change or full lifecycle/SmartStart acceptance is implied.
+Validation status and retained failures are recorded in the slice report.
+
+## Provisioning identity follow-on — latest working tree
+
+See `PARITY_PROVISIONING_SLICE_PLAN.md` and `PARITY_PROVISIONING_SLICE_REPORT.md`
+for R10's shared codec/native report fixes, accepted host matrix and retained
+standalone LR/S2 failure evidence. No native ABI
+change or full SmartStart/provisioning task acceptance is implied. The independent
+intermittent SmartStart reliability concern remains open.
+
+## Mailbox policy follow-on — latest working tree
+
+See `PARITY_MAILBOX_SLICE_PLAN.md` and `PARITY_MAILBOX_SLICE_REPORT.md` for R6/R9
+implementation, accepted host matrix and unresolved intermittent SmartStart
+failure. Earlier accepted manifests identify
+their respective slices, not the latest changed source. Feature/task parity and
+production/target/radio acceptance remain incomplete.
+
+## Receive pipeline follow-on — latest working tree
+
+See `PARITY_RECEIVE_SLICE_PLAN.md` and `PARITY_RECEIVE_SLICE_REPORT.md` for the
+R3/R4/R8 implementation and its accepted host-validation results. This follow-on changes
+the earlier tested bytes and requires ABI 3. Earlier accepted manifests remain
+historical evidence for the R1/R2/R5/R7 baseline, not acceptance of this new slice.
+
+## Review remediation slice — implemented and host-validated
+
+This section records the current `zwrap-experimental` working-tree changes in
+Grizzly (`a40edde` base), wrapper (`523de1a` base), and core (`d486eef` base).
+No implementation commits were created by this execution. Exact tested bytes,
+base revisions, branch names and dirty status are recorded in the validation
+manifests; the older worktree/commit descriptions below remain historical.
+Grizzly's plan/report are canonical. See `PARITY_NEXT_SLICE_PLAN.md` for scope
+and Grizzly's `docs/zwrap-code-review.md` for finding definitions.
+
+### Implemented corrections
+
+- **R2 / S1:** both Serial API variants use one checked 0x49 cursor decoder.
+  It validates negotiated node-ID width, complete variant headers, remaining
+  input, destination capacity and non-narrowing SmartStart lengths before
+  copying/publishing. Included-NIF parsing reads node then length correctly.
+  Exact-size truncation tests cover ordinary, classic/LR SmartStart and
+  included-NIF callbacks, capacity boundaries and BYTE-addition overflow.
+  The new production-dispatch regression fails under ASan before the fix.
+- **R7 / S2:** `Zwrap.get_node_info/2,3` wraps the existing core API, preserving
+  acceptance versus completion and native NM serialization. Its event copies
+  the borrowed CC stream while the callback is live, validates the 246-byte
+  producer bound (256-byte NM report minus its statically checked 10-byte
+  header), and preserves actual ID, status/code, age nibble, protocol bytes,
+  wire key mask, device classes and extended/security markers. All **35 distinct
+  core functions and 22 callback variants** pass the wrapper inventory guards.
+  Negative RF/LR fixtures now explicitly disable capabilities instead of
+  depending on simulator defaults. Tests exercise IDs 1/7, cached/unknown/
+  not-responding/refresh reports, caller death, busy ownership and eventual
+  maintenance availability after the remaining native work drains.
+- **R1 / S3:** Grizzly validates the real inclusion byte-list contract with a
+  bounded proper-list check, decodes existing scalar/CC fields directly, and
+  no longer constructs/reparses an artificial binary node-info frame.
+  Malformed terminal events produce a bounded typed diagnostic, keep unresolved
+  native ownership reserved, and do not crash or fabricate success. Empty-list
+  failures, security failures, late/duplicate and no-pending reports are tested.
+  Actual Rust-helper/fake-NCP tests cover explicit classic completion and
+  autonomous LR completion with controller ID 7; autonomous events remain
+  observations, not full Grizzly SmartStart adoption.
+- **R5 / S4:** the native sync/async calling edge stamps one monotonic deadline.
+  Connection, mailbox, retries and backend admission preserve/check that value;
+  timer messages carry the logical deadline to reject stale generations.
+  Zero/expired admission reports timeout, not NACK/retry. Deterministic tests
+  cover delayed initial dispatch/classification, wake-before-expiry ordering,
+  retries, remaining budget, local-controller admission and stale messages.
+  Previously accepted native work remains owned; expiry is not RF cancellation.
+
+Validation also exposed fixture assumptions. S2 fake-device authenticated data
+now uses the configured controller ID rather than node 1. Tests wait for actual
+native idle rather than treating initialization/RD-finished observations as
+quiescence. The JSON example's `idle` command calls the existing core operation
+14; no new native operation or test-only production port API was introduced.
+The new wrapper tests explicitly stop the helper while the fake NCP is still
+owned by the test, rather than allowing fixture teardown to race native logs.
+These changes do not complete production readiness, reset or helper lifecycle.
+
+### Observed validation results
+
+Final complete run:
+`PARITY_FULL_ASAN=1 scripts/validate_parity.sh`, with an activated Python
+`cryptography` environment and the actual adjacent source checkouts.
+
+- Core: all six host ASan/UBSan harnesses passed with fatal assertions and
+  nonrecovering sanitizers; node-add reports passed under the same strict host
+  policy; the unused legacy Serial API translation unit compiles.
+- Core full normal and address-only ASan fake-NCP suites: **29 tests each,
+  zero failures, one reduced-node-build test skipped**. Classic/US-LR/EU-LR,
+  empty-NIF removal/re-inclusion and node-info workflows all ran. The separate
+  max-node build was not rerun by this slice.
+- Rust: **34 unit tests passed**; formatting and strict Clippy passed.
+- Wrapper: **57 tests passed**, including the actual helper/fake NCP.
+- Grizzly native: **52 tests passed**, including real-helper inclusion and
+  deadline regressions.
+- Grizzly ZIPGateway: **53 doctests, 1,184 tests passed**, six exclusions retained.
+- Both production warning-as-error builds and assembled host releases passed
+  source/dependency/artifact isolation, stale-artifact repair, fixed backend
+  selection and missing-cross-target rejection checks.
+- Grizzly formatting, strict Credo and whitespace checks passed. Source-manifest
+  unit tests passed; before/after source identity verification passed.
+
+Logs, toolchain versions, exit status and exact tested manifests are retained at
+`/tmp/zwrap-slice-validation/final-matrix`. The three base HEADs were unchanged
+through that run; working-tree hashes identify the actual implementation.
+Only documentation/checkpoint copies were updated after that accepted run.
+
+Earlier attempts are retained, not silently retried as successes: the optional
+ASan suite had an EU SmartStart timeout, and another normal run had an LR
+SmartStart timeout. The isolated EU ASan rerun passed. After strengthening the
+startup idle precondition, the final complete normal and ASan suites both
+passed. A new wrapper test also initially assumed immediate global maintenance
+availability after one report; it now waits boundedly for genuine native drain.
+This is not a claim that every possible simulator/S2 timing issue is eliminated.
+
+The validation script now uses current sibling defaults, checks Python crypto
+prerequisites, includes all six strict harnesses and full native workflows,
+retains manifests on failure, and rejects source/branch movement during a run.
+Set `PARITY_FULL_ASAN=1` for full address-only integration. That is still **not**
+whole-stack UBSan certification; the previously documented startup signed-shift
+finding and broader native audits are not closed by this slice.
+
+### Remaining gates
+
+R1/R2/R5/R7 are resolved within the defined host slice. R3/R4/R6/R8/R9/R10 remain
+open: RX security/addressing context, truthful Supervision execution,
+wrapper-aware receive routing, physical awake windows/leases, classification
+refresh and LR provisioning semantics. C09/P01/P06/P09/P11 and their packages
+remain partial/open. No additional state-changing RF handler was enabled.
+Production readiness still needs a stronger lifecycle model; initial helper
+success alone does not prove new NM work can start safely. Secure learn, complete
+SmartStart workflows, cancellation, OTA/OTW, writer/callback audits, recovery,
+physical radio/certification and ARM/Nerves deployment remain unverified.
+
 
 ## Worktrees and preservation
 
@@ -452,6 +635,11 @@ is missing. No package or group is complete merely because a unit test passed.
   deployment.
 
 ## Next implementation order
+
+The bounded R1/R2/R5/R7 remediation slice is implemented and host-validated as
+recorded above. Next focus: context-preserving receive/Supervision behavior
+(R3/R4/R8), then awake/classification policy (R6/R9) and provisioning semantics
+(R10). The broader roadmap below remains unfinished.
 
 1. Audit remaining serial callbacks (other routes, neighbor, NM/security),
    establish NCP callback lifetime/reuse contracts, and finish writer/reference/

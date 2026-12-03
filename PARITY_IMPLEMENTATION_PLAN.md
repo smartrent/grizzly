@@ -1,5 +1,24 @@
 # Zwrap task parity — cross-repository implementation plan
 
+> **Mailbox ownership superseded:** use the native implementation imported from
+> `origin/SRDC-6988-EU_LR`, not the historical Elixir scheduler described below.
+> See `PARITY_NATIVE_MAILBOX_MIGRATION_REPORT.md` at the repository root.
+
+> Commit checkpoint: This is a historical planning/validation record. The
+> implementation is now committed; see [PARITY_COMMIT_CHECKPOINT.md](PARITY_COMMIT_CHECKPOINT.md)
+> for commit order, companion ABI dependencies and evidence limits. Base HEADs,
+> dirty-tree manifests and "no commits" statements below describe their capture
+> time, not the current checkout.
+
+## Latest execution slice
+
+[`PARITY_NEXT_SLICE_PLAN.md`](PARITY_NEXT_SLICE_PLAN.md) records the implemented,
+host-validated review remediation slice: R1/R2/R5/R7 (inclusion event shape,
+Application Update bounds, absolute host deadlines and API/event coverage).
+See `PARITY_IMPLEMENTATION_REPORT.md` for actual results and remaining gates.
+The original worktree baselines and execution history below remain historical;
+this slice does not complete any whole parity package or hardware gate.
+
 ## Scope, baselines and worktrees
 
 Implement the task contracts in `docs/zwrap-feature-parity.md` and its summary.

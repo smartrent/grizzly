@@ -15,8 +15,8 @@ GRIZZLY_BACKEND=zipgateway mix test
 
 # Native build, in this three-worktree development layout.
 export GRIZZLY_BACKEND=zwrap
-export GRIZZLY_ZWRAP_PATH=../zipato-zwrap-parity
-export ZWAVE_CORE_ROOT=../zipato-zwave-core-parity
+export GRIZZLY_ZWRAP_PATH=../zwrap-rust
+export ZWAVE_CORE_ROOT=../zipato-zwave-core
 mix deps.get
 mix compile
 mix test --include zwrap_integration
@@ -36,6 +36,19 @@ controller/transport implementation and dependencies. Shared command codecs
 remain. ZIPGateway will be retired only after
 parity, deployment and legacy-support gates are met. No deployed backend
 conversion or bidirectional database converter is required.
+
+## Native reset admission
+
+Set-default returns `{:error, :busy}` while native application/serial callbacks, protocol
+work, probing or maintenance prevent the existing idle observation from being
+true. An RF log or a terminal inclusion report alone is not proof of drain.
+Rejection neither cancels accepted work nor releases its ownership; await actual
+completion before requesting reset again. Acceptance is still distinct from
+the `:set_default` native completion event. This bounded guard is not a complete stop/restart,
+identity-refresh, serial-handoff or recovery workflow.
+
+The reliability slice and remaining historical SmartStart/S2 failures are recorded
+in `../PARITY_RELIABILITY_SLICE_REPORT.md`.
 
 ## Native startup
 
@@ -71,11 +84,11 @@ Z/IP packets. Request handlers retain ACK/report/retry/deadline semantics.
 Native TX contexts distinguish attempts; frames without protocol IDs cannot
 provide perfect provenance after a timeout.
 
-Elixir owns the bounded sleeping queues, cancellation, wake-up drain, awake
-leases and statistics. `more_info` requests a host grace lease. Unknown mode
-classification currently attempts transmission; complete mailbox policy remains
-unfinished. Statistics retain separate host-application and native application-
-pipeline views, not complete RF/IMA accounting.
+The upstream native core owns sleeping queues, classification, wake sessions and
+WUNMI. Elixir owns request matching, logical deadlines/cancellation and session
+intent. `more_info` uses the native three-second inactivity grace (also applied
+to ordinary successful sends). Statistics retain separate host-application and
+native application-pipeline views, not complete RF/IMA accounting.
 
 Opted-in async sessions receive unmatched firmware requests. OTA fragments are
 capped conservatively at 128 bytes; complete OTA/OTW acceptance is outstanding.
@@ -155,3 +168,150 @@ The earlier unsupported inventory and prototype implementation report are kept
 as historical baselines; their current deltas are recorded in the new report.
 No physical-radio, OTA/OTW recovery or Nerves release validation is implied by
 passing host/fake-NCP tests.
+
+### Native request deadlines
+
+The native profile stamps one monotonic deadline at sync/async connection
+caller dispatch, before GenServer queueing, directory classification or mailbox
+submission. The default remains 15,000 ms. Dequeue, retry and backend admission
+share that deadline; retries do not renew it. Timer delivery only drives cleanup:
+an older wake message cannot authorize a send after the deadline.
+
+Expiry is reported as a timeout, not an RF NACK. Work already accepted by the
+native stack can still complete after the logical timeout; this does not confirm
+cancellation or rollback. Awake-window/lease policy and ambiguous late-report
+correlation remain separate unfinished contracts.
+
+### Reproducing host parity checks
+
+Use a Python environment containing `cryptography` (for example, create a venv
+outside the source checkouts and run `python -m pip install cryptography`). Put
+that environment on PATH before running `scripts/validate_parity.sh`. Linux C
+build tools, ASan/UBSan, Rust/Cargo, libclang, Erlang/Elixir and Mix dependencies
+are also required. The script records toolchain versions and fails preflight if
+Python crypto support is missing.
+
+Sibling defaults are `../zwrap-rust` and `../zipato-zwave-core`; override them
+with `GRIZZLY_ZWRAP_PATH` / `ZWAVE_CORE_ROOT`. `ARTIFACT_DIR` must be outside all
+source checkouts. Logs, exit status and before/after source manifests are kept
+on failure too, and source/branch changes during a run invalidate acceptance.
+Set `PARITY_FULL_ASAN=1` to additionally run the full address-only native
+integration suite. Focused host harnesses always use fatal assertions and
+nonrecovering ASan/UBSan; full address-only integration is not whole-stack
+UBSan certification.
+
+## Native receive dispatch (ABI 3)
+
+An isolated Elixir worker normalizes bounded Multi Command/Supervision framing
+before request/session/wake/local dispatch. The backend admits at most 128 frames
+without waiting synchronously for handlers. Containers are bounded at 2,048 bytes,
+64 leaves and four wrapper levels. Unsupported wrapper combinations do not execute.
+Source/destination IDs, endpoints, RX scheme/flags and native security flags are
+preserved. Missing/foreign/wrong-endpoint context is not silently promoted to a
+root-device singlecast. RF network-management commands remain blocked after
+unwrapping. Local protected commands require the highest common granted scheme;
+always-nonsecure discovery classes retain their explicit exception.
+
+Custom native request handlers must implement the optional
+`Grizzly.Requests.Handler.matches_command?/2` callback or submission returns
+`{:error, :unsupported_native_matcher}`. This separates consumption from a state
+change, including empty aggregate fragments. ZIPGateway's callback contract and
+legacy Supervision behavior remain unchanged.
+
+Native Supervision reports synchronous execution results, not generic decoder or
+notification success for unsupported actuators. Replies preserve endpoint/scheme
+context and are suppressed for group/foreign traffic. The latest session per
+source/endpoint/security peer is retained (maximum 1,024 peers); new peers at
+capacity fail closed, without evicting execution history. Multicast follow-up
+reports the prior result without re-execution. History is volatile across worker
+or helper restarts, not durable exactly-once delivery. Intermediate Working/status
+update workflows and full on-air timing acceptance remain open.
+
+The default native NIF no longer claims unimplemented Z-Wave Plus/Application
+Status handlers. Native Version CC responses do not advertise decoder-only device
+classes. Full host/core application NIF negotiation (including supported local
+association versions and richer Version/Z-Wave Plus handlers) remains unfinished;
+this is not a claim of complete command-class or certification parity.
+
+## Native application capability profile
+
+At initialization the core publishes its normal PAN NIF to the NCP and retains
+an owner-thread snapshot of the public/secure class lists. `Zwrap.control(c,
+:application_info)` returns the bounded versioned binary snapshot, not the old
+IP/ZIP NIF. A serial ACK is not an on-air NIF capture. Unsupported or invalidated
+snapshots fail explicitly.
+
+Grizzly selects the fixed `:grizzly_v1` host profile before helper initialization.
+Version v1 uses actual controller version facts. Manufacturer Specific v1 is
+advertised only when `manufacturer_id`, `product_type` and `product_id` are all
+explicitly configured. The profile uses the native highest S2 scheme's secure
+list (public on a nonsecure network); S0-only/learn and unexpected-reset
+reconfiguration are not completed here. Standalone consumers do not select this
+profile unless they implement its handlers.
+
+`Grizzly.send_command(:gateway, :application_node_info_get)`, `:version_get`,
+`:version_command_class_get` and `:manufacturer_specific_get` use the same
+snapshot as RF answers. Unsupported class versions return zero; unimplemented
+local services remain errors, not invented RF commands. The normal Version
+report describes NCP library/protocol and firmware target 0, not a fictitious
+host firmware version. Raw SAPI NIF writes are rejected.
+
+Existing association handlers use actual capacity, root/endpoint projection,
+bounded fragments and capacity-checked writes. Unsupported endpoint bit addressing,
+invalid IDs and malformed mutation framing fail. The full lifeline/association
+advertisement, Z-Wave Plus, Version v2/v3 and asynchronous Supervision contracts
+remain unfinished. See `../PARITY_APPLICATION_SLICE_REPORT.md` for validation.
+
+## Native mailbox (ABI 4)
+
+The mailbox from `origin/SRDC-6988-EU_LR` (`d08e721`) is the sole scheduler.
+The former `Grizzly.Backends.Zwrap.Mailbox` process, classifier and automatic
+WUNMI sender are removed. The upstream native defaults are 32 RAM-only queue
+entries, FIFO per node, 24-hour maximum queued lifetime, three-second inactivity
+grace, 30-second stalled awake window and 250 ms polling. Network Management
+and RD interviews retain priority. These are native defaults, not physical
+wakefulness guarantees. Nonempty `zwrap_options[:mailbox_options]` is rejected;
+build-time core constants replace the old host scheduler configuration.
+
+The direct Zwrap standard send/request APIs follow upstream classification.
+Grizzly's managed submit uses the same queue and waits for known native RD
+classification (absent or incomplete records do not imply listening). It maps
+the original BEAM deadline onto a sampled wrapping native clock, conservatively
+subtracting sample latency and a drift allowance. It does not restart that
+budget at wake-up. Queued acceptance, native transport admission, TX completion
+and application report matching are separate. Native FIFO ownership persists
+through report matching or logical release. Unsent expiry/cancel has a typed
+non-TX outcome; cancellation after admission retains genuine callback ownership.
+Explicit RF replies preserve their native endpoint/security context and bypass
+the sleeping queue rather than being deferred to an unrelated wake.
+
+Only a native validated root Wake Up Notification (or the inclusion hook) opens
+a wake session. Enqueue and leases are not RF evidence. Upstream SIS broadcast
+and inclusion sessions do not automatically send WUNMI. Explicit application
+sessions acquire bounded 120-second native sleep-suppression leases; renewal is
+by owner progress without creating awake evidence. Native removal/reset retires
+leases and queued work. A quiet SQL lease freezes mailbox dispatch; release of
+RAM intent is allowed during the lease. A committed RD reload conservatively
+invalidates queued/held work because imported identities may have changed.
+
+`Zwrap.mailbox_status/2` exposes native queued, in-flight, awaiting-report and
+per-node awake/lease facts. There is no host classification cache or test mode
+injection. Neither these facts nor the async compatibility `queued_delay` report
+prove physical device wakefulness, guaranteed delivery or a Z/IP queue delay.
+See `../PARITY_NATIVE_MAILBOX_MIGRATION_REPORT.md` for source provenance and validation.
+
+## Provisioning Network Status identity (R10)
+
+Get/iteration reports retain full classic/LR node IDs. The four-byte Network
+Status value uses a zero classic byte for an LR identity, followed by status and
+big-endian LR ID. Two-byte classic values remain supported; classic encoding and
+nonzero-classic precedence remain compatible. LR encoding now uses the four-byte
+form. Zero means unassigned, not the local controller. Network Status is reported
+from the native directory association; it does not independently prove fresh NCP
+membership or successful inclusion.
+
+Complete unsupported Network Status values remain opaque `:unknown` extensions;
+truncated metadata yields `{:error, :invalid_provisioning_metadata}` for native
+get/iteration, plus a native-error diagnostic, without crashing the backend.
+Successful provisioning/query/restart regressions do not close provisioning-list
+mutation semantics or the separate intermittent SmartStart failures.

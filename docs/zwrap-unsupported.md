@@ -110,17 +110,12 @@ local management command is an unsupported option.
 
 ## Partial support and unavailable semantics
 
-- **Sleeping-node queue delay/pings**: mailbox handling is intentionally absent
-  from the core; queues, wake-up scheduling and keep-awake policy belong in
-  Elixir/Grizzly. The current Grizzly integration does not yet implement that
-  scheduler. The native API does not report Z/IP NACK-waiting, expected delay or
-  queue keep-alive notifications. No `queued_ping` or genuine sleeping-device
-  `queued_delay` events are synthesized.
-  The initial async `queued_delay` report is retained only for Grizzly API
-  compatibility; it does not prove a sleeping-device queue entry. Timeout bounds
-  remain caller-controlled.
-- **`more_info: true`**: `{:error, :unsupported_backend_option}`. This is a Z/IP
-  flag, not a native send option. `more_info: false` works.
+- **Sleeping-node queue delay/pings**: the upstream native mailbox now owns
+  sleeping-device scheduling (see `backends.md`). The API does not synthesize
+  Z/IP NACK-waiting, expected delay, or queue keep-alives. The initial async
+  `queued_delay` report is compatibility information, not an RF outcome.
+- **`more_info: true`**: accepted by Grizzly; the upstream native mailbox uses
+  a three-second idle grace rather than a Z/IP transport flag.
 - **Transmission statistics**: `transmission_stats: true` returns the available
   native TX map at `:native_tx_report`. ZIPGateway IMA fields, RSSI bar
   calculations, route-speed normalization, remote power normalization and

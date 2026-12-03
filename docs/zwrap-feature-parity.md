@@ -1,5 +1,9 @@
 # Task-level feature parity: Grizzly on Zwrap
 
+> **Mailbox ownership superseded:** use the native implementation imported from
+> `origin/SRDC-6988-EU_LR`, not the historical Elixir scheduler described below.
+> See `PARITY_NATIVE_MAILBOX_MIGRATION_REPORT.md` at the repository root.
+
 > Historical prototype baseline/proposal. This worktree now has a partial
 > implementation beyond that baseline. Use the current progress report for
 > implemented behavior, validation and all remaining task IDs.
