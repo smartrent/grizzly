@@ -5,6 +5,7 @@ defmodule Grizzly.AssociationsTest do
   alias Grizzly.Associations
   alias Grizzly.Associations.Association
   alias Grizzly.Options
+  alias Grizzly.ZWave.Commands
 
   @moduletag max_per_group: 5
 
@@ -130,7 +131,7 @@ defmodule Grizzly.AssociationsTest do
   end
 
   defp reset_report(status) do
-    command = Grizzly.ZWave.Commands.create!(:default_set_complete, seq_number: 1, status: status)
+    command = Commands.create!(:default_set_complete, seq_number: 1, status: status)
     {:ok, Grizzly.Report.command(1, command)}
   end
 end
