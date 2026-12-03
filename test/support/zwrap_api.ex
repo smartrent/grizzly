@@ -48,8 +48,14 @@ defmodule GrizzlyTest.ZwrapAPI do
   end
 
   def emit(controller, event, fields) do
-    subscriber = Agent.get(controller, & &1.subscriber)
-    operation = Agent.get(controller, & &1.operation)
+    Agent.update(controller, &emit_event(&1, event, fields))
+  end
+
+  # The real wrapper publishes lifecycle events from one controller process.
+  # Preserve that order in scripted tests, even when the driver runs on an
+  # independent BEAM scheduler and completes an operation immediately.
+  defp emit_event(state, event, fields) do
+    %{subscriber: subscriber, operation: operation} = state
 
     lifecycle? =
       event in [
@@ -69,10 +75,13 @@ defmodule GrizzlyTest.ZwrapAPI do
         do: Map.put_new(fields, :operation_id, operation.operation_id),
         else: fields
 
-    if event == :set_default and fields[:result] == :success and
-         fields[:operation_id] == operation[:operation_id] do
-      Agent.update(controller, &%{&1 | identity: {1, fields.home_id}})
-    end
+    state =
+      if event == :set_default and fields[:result] == :success and
+           fields[:operation_id] == operation[:operation_id] do
+        %{state | identity: {1, fields.home_id}}
+      else
+        state
+      end
 
     fields =
       if event == :send_data_appl_complete,
@@ -104,8 +113,10 @@ defmodule GrizzlyTest.ZwrapAPI do
 
     if terminal? and operation != nil and fields[:operation_id] == operation.operation_id and
          valid? do
-      Agent.update(controller, &%{&1 | operation: nil})
       send(subscriber, {:zwrap, :management_event, Map.put(operation, :active, false)})
+      %{state | operation: nil}
+    else
+      state
     end
   end
 
@@ -114,31 +125,28 @@ defmodule GrizzlyTest.ZwrapAPI do
   defp valid_classes?(_, _), do: false
 
   def management_start(controller, function, opts) do
-    {owner, result} = Agent.get(controller, &{&1.owner, &1.result})
-    args = if opts[:node_id], do: [opts[:node_id]], else: []
-    send(owner, {:native_call, function, args})
+    Agent.get_and_update(controller, fn state ->
+      args = if opts[:node_id], do: [opts[:node_id]], else: []
 
-    if result == :ok do
-      operation =
-        Agent.get_and_update(controller, fn s ->
-          id = s.next_operation + 1
+      if state.result == :ok do
+        id = state.next_operation + 1
 
-          op = %{
-            operation_id: id,
-            kind: function,
-            active: true,
-            autonomous: false,
-            node_id: opts[:node_id] || 0
-          }
+        operation = %{
+          operation_id: id,
+          kind: function,
+          active: true,
+          autonomous: false,
+          node_id: opts[:node_id] || 0
+        }
 
-          {op, %{s | operation: op, next_operation: id}}
-        end)
-
-      send(Agent.get(controller, & &1.subscriber), {:zwrap, :management_event, operation})
-      {:ok, operation.operation_id}
-    else
-      result
-    end
+        send(state.subscriber, {:zwrap, :management_event, operation})
+        send(state.owner, {:native_call, function, args})
+        {{:ok, id}, %{state | operation: operation, next_operation: id}}
+      else
+        send(state.owner, {:native_call, function, args})
+        {state.result, state}
+      end
+    end)
   end
 
   def management_cancel(controller, id) do
