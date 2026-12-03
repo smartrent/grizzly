@@ -64,7 +64,7 @@ printf 'Both assembled host releases retain their compiled backend.\n'
   cd "$GRIZZLY_ZWRAP_PATH"
   log=$(mktemp)
   trap 'rm -f "$log"' EXIT
-  if env -u CARGO_BUILD_TARGET MIX_TARGET=parity_probe mix compile >"$log" 2>&1; then
+  if env -u CARGO_BUILD_TARGET -u NERVES_SDK_SYSROOT MIX_TARGET=parity_probe mix compile >"$log" 2>&1; then
     echo 'Unspecified cross target was accepted' >&2
     exit 1
   fi

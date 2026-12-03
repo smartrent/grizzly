@@ -87,4 +87,5 @@ run credo env GRIZZLY_BACKEND=zipgateway mix credo --strict
 run zwrap-deps env GRIZZLY_BACKEND=zwrap mix deps.get
 run zwrap-tests env GRIZZLY_BACKEND=zwrap mix test --include zwrap_integration
 run production-builds scripts/check_backend_builds.sh
+run consumer-builds bash scripts/check_consumer_builds.sh
 run grizzly-diff git diff --check

@@ -4,11 +4,21 @@ defmodule Grizzly.MixProject do
   use Mix.Project
 
   @version "9.1.5"
-  @backend (case System.get_env("GRIZZLY_BACKEND", "zipgateway") do
-              "zipgateway" -> :zipgateway
-              "zwrap" -> :zwrap
-              other -> raise "Invalid GRIZZLY_BACKEND: #{inspect(other)}"
+  # When loaded as a dependency, the consuming application's compile-time
+  # config is already loaded by Mix. Its choice governs the dependency graph
+  # as well as the compiled runtime. Keep the env selector for standalone tests.
+  @backend (if Mix.Project.get() do
+              Application.compile_env(:grizzly, :backend, :zipgateway)
+            else
+              case System.get_env("GRIZZLY_BACKEND", "zipgateway") do
+                "zipgateway" -> :zipgateway
+                "zwrap" -> :zwrap
+                other -> raise "Invalid GRIZZLY_BACKEND: #{inspect(other)}"
+              end
             end)
+
+  unless @backend in [:zipgateway, :zwrap],
+    do: raise(ArgumentError, "invalid configured Grizzly backend: #{inspect(@backend)}")
 
   def project() do
     [
