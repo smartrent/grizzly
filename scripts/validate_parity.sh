@@ -52,6 +52,7 @@ run() {
 }
 run toolchain bash -c 'python3 -c "import sys, cryptography; print(sys.version); print(cryptography.__version__)"; mix --version; rustc -vV; cargo --version; gcc -dumpfullversion'
 run source-manifest-tests python3 "$ROOT/scripts/test_parity_source_manifest.py"
+run native-artifact-tests python3 "$ROOT/scripts/test_verify_native_artifact.py"
 cd "$ZWAVE_CORE_ROOT"
 run c-sanitizers make test-host-bounds
 run c-tx-sanitizers make test-host-tx

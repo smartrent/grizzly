@@ -154,8 +154,11 @@ defmodule Mix.Tasks.Grizzly.CheckBuild do
 
     hash = Base.encode16(:crypto.hash(:sha256, File.read!(binary)), case: :lower)
 
+    target = System.get_env("CARGO_BUILD_TARGET") || host_rust_target!()
+
     if metadata.sha256 != hash or metadata.environment != :prod or
-         metadata.mix_target != Mix.target(),
+         metadata.mix_target != Mix.target() or metadata.target != target or
+         metadata.core_abi != 5,
        do: Mix.raise("native executable does not match target/environment manifest")
 
     case File.lstat(app_priv) do
@@ -169,5 +172,12 @@ defmodule Mix.Tasks.Grizzly.CheckBuild do
       unless File.regular?(Path.join([Mix.Project.app_path(), "priv", name])),
         do: Mix.raise("missing legacy private artifact #{name}")
     end
+  end
+
+  defp host_rust_target!() do
+    if Mix.target() != :host, do: Mix.raise("CARGO_BUILD_TARGET required for target verification")
+    {version, 0} = System.cmd("rustc", ["-vV"])
+    [_, host] = Regex.run(~r/^host: (.+)$/m, version)
+    host
   end
 end

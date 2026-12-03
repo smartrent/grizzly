@@ -15,7 +15,11 @@ defmodule Grizzly.MixProject do
       app: :grizzly,
       grizzly_backend: @backend,
       version: @version,
-      build_path: "_build/#{@backend}",
+      build_path:
+        if(Mix.target() == :host,
+          do: "_build/#{@backend}",
+          else: "_build/#{@backend}/#{Mix.target()}"
+        ),
       test_paths: if(@backend == :zwrap, do: ["test_native"], else: ["test"]),
       elixir: "~> 1.16",
       elixirc_paths: Grizzly.BuildProfile.sources(@backend, Mix.env()),
