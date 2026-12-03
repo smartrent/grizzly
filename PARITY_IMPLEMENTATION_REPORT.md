@@ -669,7 +669,11 @@ recorded above. Next focus: context-preserving receive/Supervision behavior
 
 See `PARITY_M0_M1_REPORT.md` for the managed ABI-5 operation contract, confirmed
 cancellation, reset reconciliation, quiet helper stop/restart, serial ownership
-and host build lane. Target firmware/toolchain and physical hardware acceptance
-remain open. The upstream native mailbox remains the sole scheduler. Learn,
+and host build lane. The exact M0/M1 source passed the full host matrix. The
+first target is Macaw (`../smartrent_hub/smartrent_hub_fw`); the AArch64 helper
+cross-build and static verification passed, and an opt-in firmware integration
+is committed locally. Private Hex authentication blocks full firmware assembly;
+target library/runtime and physical hardware acceptance remain open.
+The upstream native mailbox remains the sole scheduler. Learn,
 complete controller application, inclusion metadata and secondary-controller
 work continue under M2–M4 of `PARITY_HARDWARE_BRINGUP_PLAN.md`.

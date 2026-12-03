@@ -52,6 +52,12 @@ For ARM/Nerves, build in the actual consuming firmware project with explicit
 `scripts/verify_native_artifact.py --target <rust-target> --mix-target <mix-target>
 --loader <expected-loader> <path-to-zwrap_port>`. The host build is not firmware.
 
+The first target integration is Macaw (`../smartrent_hub/smartrent_hub_fw`,
+local branch `zwrap-macaw-bringup`). See its `ZWAVE_MACAW_BRINGUP.md` and
+`scripts/build_zwrap_macaw.sh` for the independent native firmware profile.
+The AArch64 helper build has passed; full firmware assembly remains blocked
+by private package authentication. See `../PARITY_M0_M1_REPORT.md` for evidence.
+
 The native runtime exposes quiet planned stop/start/restart in
 `Grizzly.Backends.Zwrap`. `stop_native/0` returns busy rather than discarding
 accepted mailbox, transport, NM or directory work. Only a confirmed helper exit

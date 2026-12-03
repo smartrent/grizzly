@@ -1,8 +1,9 @@
 # M0/M1: native build lane and management lifecycle
 
-Implementation follows `PARITY_HARDWARE_BRINGUP_PLAN.md`. The actual consuming
-firmware project, target CPU/libc/toolchain, physical controller and RF region
-were not supplied. The host build lane is implemented; cross-target and physical
+Implementation follows `PARITY_HARDWARE_BRINGUP_PLAN.md`. The host build and
+M1 lifecycle slice have passed host validation. The first consuming firmware
+project is now identified as `../smartrent_hub/smartrent_hub_fw`, target `macaw`.
+The AArch64 helper cross-build is verified; full firmware assembly and physical
 acceptance remain open. Do not flash the host OTP release as a firmware image.
 
 ## M0
@@ -84,8 +85,7 @@ wrong cancel ID, shutdown busy and actual exit; native Grizzly tests covered
 failed reset storage preservation, late successful reset, stale terminal ID,
 uncertain destructive-operation fault and planned restart with identity readback.
 All intermediate failures are retained in `/tmp/zwrap-lifecycle-validation.M68PZt`.
-The final unchanged-source full matrix and host artifact assembly are recorded
-in the acceptance section once complete.
+The final matrix and artifact evidence are recorded below.
 
 Remaining within M1: physical stop/cancellation callback behavior on target SDK,
 complete callback audits of currently disabled learn/remote role paths, stronger
@@ -94,3 +94,95 @@ unknown autonomous results and complete recovery workflows. Current C code
 still uses upstream serial protocol retry behavior and bounded echoes; these
 are not physical timing/certification guarantees. No new mailbox policy or
 runtime fallback. Per the plan, M2–M4 functionality is not implemented here.
+
+## Host acceptance
+
+The final `PARITY_FULL_ASAN=1` matrix completed with exit status 0 at
+`/tmp/zwrap-lifecycle-validation.M68PZt/full-matrix-03`. Exact tested revisions:
+
+| Repository | Revision |
+| --- | --- |
+| Grizzly | `e5392af8559a5fc301b43fbe03bd175e8568ea5e` |
+| Zwrap | `be94014d5b270c46d8d3cf2c920143b71dd6b651` |
+| Core | `91621724eb402bdd2cf46d4f20b26a5ebd25e0bd` |
+
+Before/after source manifests match, with clean trees. The pinned upstream
+`d08e72187629b7fc1c640e6fc00078ae79438d2f` remains a real core ancestor.
+The first matrix failed because legacy association reset fixtures did not
+supply a confirmed reset outcome; `73cf905` corrected the fixtures and added
+failed-reset preservation. The second passed both simulator suites, wrapper
+and legacy tests, but strict Credo rejected a nested module reference.
+`e5392af` corrected that alias, and the complete third matrix passed:
+
+- Eleven strict C sanitizer/unit/reduced-build checks and legacy serial compile.
+- 55 normal and 55 address-sanitized fake-NCP cases, one skip in each;
+  two additional reduced-capacity integration cases.
+- 37 Rust tests and Clippy with warnings denied; 63 wrapper tests.
+- 81 native Grizzly tests; 1,196 ZIPGateway tests and 53 doctests (six excluded).
+- Source/artifact verifier tests, formatting, strict Credo, both production
+  build profiles with warnings as errors, stale-artifact checks and assembled
+  host release isolation.
+
+A scan of 214 retained logs found no sanitizer finding or unexpected panic or
+crash. The intentional fatal-assertion fixture at `tests/unit/test_serial_tx.c:429`
+was exercised. The 300 `SQL Error: Unknown` reset-initialization diagnostics
+in 60 logs match the pre-existing inventory matrix pattern; this is not a
+SQLite recovery acceptance claim. SUC rejection, malformed frame and failed
+probe fixture diagnostics remain. Evidence includes `diagnostic-audit.json`.
+
+The separate host candidate assembly succeeded at the previous Grizzly test
+checkpoint `73cf905` (the subsequent change was a test-only alias):
+`/tmp/zwrap-lifecycle-validation.M68PZt/host-candidate/grizzly-host.tar.gz`.
+Archive SHA-256:
+`e919d73d9c83c7e4291605061ad58908ffd8dc8256b5769badf57e46e9b06f1c`.
+The installed helper is ABI 5, `x86_64-unknown-linux-gnu`, with loader
+`/lib64/ld-linux-x86-64.so.2`. Host artifact assembly is not firmware acceptance.
+
+## First hardware target: Macaw
+
+The SmartRent Hub checkout was based on `48125943` (firmware 1.38.3).
+The target integration is on local branch `zwrap-macaw-bringup`, commit
+`a82c1464146b84f929ad5f3256e7908fbad2a76d`. It adds an opt-in compiled native
+profile, separate dependency/build/lock paths and Z-Wave-related stores,
+backend-aware startup and health presentation, an omitted legacy bridge,
+OTW and unqualified PTI integration, and a build-only artifact verification
+script. Legacy profile defaults and original firmware lock are preserved.
+See `../smartrent_hub/smartrent_hub_fw/ZWAVE_MACAW_BRINGUP.md` and
+`scripts/build_zwrap_macaw.sh` in that firmware project. Both dependency-free
+configuration preflights passed; the entire HubCore/Piston runtime has not
+been compiled or exercised under this profile.
+
+The installed Nerves AArch64 GCC 13.2.0 toolchain cross-built the wrapper with
+warnings as errors, `MIX_TARGET=macaw`, `MIX_ENV=prod`, Rust target
+`aarch64-unknown-linux-gnu`, explicit matching linker/archiver/sysroot and
+ABI 5. Fresh verified evidence, with identical before/after manifests at
+all three tested revisions above:
+
+`/tmp/zwrap-lifecycle-validation.M68PZt/macaw-cross-verified`
+
+- Helper: `mix/lib/zwrap/priv/zwrap_port`.
+- ELF machine 183, class 2 (64-bit AArch64), loader `/lib/ld-linux-aarch64.so.1`.
+- Required libraries: `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`.
+- Observed GLIBC symbol requirements through 2.34; actual Macaw system library
+  compatibility remains to be checked against the assembled firmware.
+- SHA-256: `6dced4da4a613a34749e8404a9d9672eebdeaeb89bbaf19dd8ca565192f6b4ae`.
+
+The firmware lock specifies `nerves_system_macaw` 0.20.0, while the original
+firmware tool configuration requests OTP 28.5.0.9 and Elixir 1.18.4.
+Use matching system OTP and an explicit Elixir 1.19+ override (required by
+Zwrap); the standalone cross-build used the available host Elixir 1.19.5 /
+OTP 28 toolchain, not a matching assembled Macaw BEAM system. The selected
+Nerves system artifact is not installed locally. The configured UART is
+`/dev/ttyZwave` (ttyS3) and the board advertises an 800-series radio; actual
+module firmware, RF region and calibration are unobserved.
+
+Full firmware preflight (`macaw-firmware-preflight-04`, exit 1) reached Mix
+private package retrieval but failed with HTTP 401 from `hexpm:smartrent`,
+including an unknown private package in the lockfile. Its source manifests
+remain unchanged. Earlier detached-worktree preflights exposed and addressed
+Mix target dependency divergence; an intermediate invocation also encountered
+an untrusted Hub mise configuration, avoided by explicit tool paths. No
+private dependency was bypassed or replaced. No `.fw` image or device boot
+was accepted. Finish with normal authorized dependency/system retrieval,
+complete target build/assembly verification, and H0/H1 physical smoke on a
+fresh disposable radio/network. M2–M4 and production retirement remain open.
