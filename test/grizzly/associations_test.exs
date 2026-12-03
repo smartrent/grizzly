@@ -105,8 +105,7 @@ defmodule Grizzly.AssociationsTest do
     expect Grizzly.send_command(3, :device_reset_locally_notification), do: :ok
     expect Grizzly.send_command(4, :device_reset_locally_notification), do: :ok
 
-    expect Grizzly.send_command(:gateway, :default_set, _, _),
-      do: {:ok, %Grizzly.Report{node_id: 1, type: :command, status: :complete}}
+    expect Grizzly.send_command(:gateway, :default_set, _, _), do: reset_report(:done)
 
     _ = Grizzly.Network.reset_controller(associations_server: server)
   end
@@ -115,11 +114,23 @@ defmodule Grizzly.AssociationsTest do
     assert :ok = Associations.save(server, 1, [1, 2, 3, 4])
     assert :ok = Associations.save(server, 2, [1, 2, 4])
 
-    expect Grizzly.send_command(:gateway, :default_set, _, _),
-      do: {:ok, %Grizzly.Report{node_id: 1, type: :command, status: :complete}}
+    expect Grizzly.send_command(:gateway, :default_set, _, _), do: reset_report(:done)
 
     _ = Grizzly.Network.reset_controller(notify: false, associations_server: server)
 
     assert [] == Associations.get_all(server)
+  end
+
+  test "failed reset preserves associations", %{server: server} do
+    assert :ok = Associations.save(server, 1, [2, 3])
+    before = Associations.get_all(server)
+    expect Grizzly.send_command(:gateway, :default_set, _, _), do: reset_report(:busy)
+    _ = Grizzly.Network.reset_controller(notify: false, associations_server: server)
+    assert Associations.get_all(server) == before
+  end
+
+  defp reset_report(status) do
+    command = Grizzly.ZWave.Commands.create!(:default_set_complete, seq_number: 1, status: status)
+    {:ok, Grizzly.Report.command(1, command)}
   end
 end
