@@ -246,3 +246,41 @@ backend, toolchain-root or Cargo-target override. It remains blocked by private
 Hex HTTP 401 (`macaw-firmware-preflight`, exit 1). Complete Macaw firmware
 assembly and hardware acceptance are still pending. All follow-up evidence
 is under `/tmp/macaw-config-validation.1hOWqy`.
+
+## Macaw early dependency discovery repair
+
+A subsequent actual firmware build reported `Compiling 281 files (.ex)` and
+rejected the discrepancy between the compiled ZIPGateway source selection and
+`:zwrap` application config. The failure was reproduced using the now-fetched
+Hub dependencies: converge before `loadconfig`, load the target config, clear
+the dependency cache and reopen Grizzly. The cached MixProject module still
+held the original `:zipgateway` attribute, even after config became `:zwrap`.
+
+The firmware project now publishes the backend obtained from `config/macaw.exs`
+before dependency discovery can occur. Grizzly recomputes its build configuration
+when Mix reopens the project, rather than caching an early backend module
+attribute. The compiled backend/config consistency guard remains intact. Tests
+cover early and cached dependency discovery, including the conflicting standalone
+environment selector. No manual selector or runtime backend switching was added.
+
+Evidence: `/tmp/macaw-build-fix.tQuu31`. Actual Hub dependency convergence
+before/after config loading now selects `:zwrap` and its dependency. Using a
+separate copy of the existing build dependencies and the locally installed
+AArch64 Nerves compiler/toolchain sysroot, the actual Grizzly/Zwrap dependency
+projects compiled successfully for `MIX_TARGET=macaw` after early convergence:
+271 Grizzly files, native backend BEAM, absent ZIPGateway controller BEAM and
+verified ABI-5 AArch64 helper. This targeted compile is not full Macaw firmware
+assembly; the normal targeted Nerves build remains blocked locally by the missing
+`nerves_system_macaw` system artifact.
+
+The final build-focused matrix (`final`, exit 0) passed 82 native tests,
+1,196 legacy tests plus 53 doctests (six excluded), formatting, both production
+releases, consumer builds and the early/cached Macaw preflight. Before/after
+source manifests match. The initial follow-up run failed nine real-helper tests
+because the command omitted the Python virtualenv and the fake NCP could not
+import `cryptography`; the environment correction is documented in the retained
+logs, not treated as an unexplained retry. Strict Credo passed separately.
+Grizzly's fix is `148f93c`, firmware's is `a17438e2`; wrapper/core runtime bytes
+are unchanged. The firmware's preceding mise update `c76b0c3f` pins Elixir
+1.19.5-otp-28 with OTP 28.5.0.9 and a regenerated lockfile. Complete target boot
+and physical acceptance remain pending.
