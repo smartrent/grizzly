@@ -79,3 +79,53 @@ lifecycle audit. No new normative protocol or physical-radio claims are made.
 The native cached report still uses its upstream age encoding and interview
 behavior. A full controller reset/storage lifecycle repair is a separate slice.
 ZIPGateway remains available as a separately compiled profile.
+
+## Accepted host validation
+
+The final implementation commit was tested without source changes:
+
+| Worktree | Exact validated revision |
+|---|---|
+| Grizzly | `0d564d73627e5e404f20a039f96c7927bf1ec94c` |
+| Zwrap | `c362f2aac32b28d70966d9a27e6492448c2f9a36` |
+| Core | `5742386a27e8fd03a4e43b6aa94b0d0803796239` |
+
+```sh
+export ZWAVE_CORE_ROOT="$(realpath ../zipato-zwave-core)"
+export GRIZZLY_ZWRAP_PATH="$(realpath ../zwrap-rust)"
+export PATH="/tmp/zwrap-application-venv/bin:$PATH"
+ARTIFACT_DIR=/tmp/another-inventory-validation PARITY_FULL_ASAN=1 MAKEFLAGS=-j8 \
+  bash scripts/validate_parity.sh
+```
+
+Actual run: `/tmp/zwrap-inventory-validation.Hv5VM0/full-matrix-01`, exit **0**.
+Before/after manifests match; `source-manifest.json` records exact file hashes.
+The core and wrapper implementation histories are unchanged.
+
+| Gate | Result |
+|---|---|
+| Strict targeted C ASan/UBSan/leaks | 11 passed |
+| Legacy Serial API translation unit | Compiled |
+| Normal fake NCP | 54 passed, 1 expected skip |
+| Address-only ASan fake NCP | 54 passed, 1 expected skip |
+| Reduced-node controller integration | 2 passed |
+| Rust | 37 passed |
+| Zwrap actual-helper suite | 62 passed |
+| Grizzly native | 78 passed |
+| Grizzly ZIPGateway | 1,195 tests + 53 doctests, 6 excluded |
+| Formatting, Clippy, strict Credo | Passed |
+| Production profiles, isolation, stale-artifact repair, both host releases | Passed |
+
+Diagnostic scan of 213 logs found no sanitizer report, unexpected assertion,
+crash, Python traceback or helper-recovery abort. The serial harness's deliberate
+fatal-assertion self-check at `tests/unit/test_serial_tx.c:386` remains expected.
+The 300 `SQL Error: Unknown` messages occur in simulator reset initialization
+(the same 60 log files exhibited the diagnostic in the prior accepted mailbox
+matrix); this pre-existing native cleanup issue is not repaired or certified by
+this slice. Expected SUC rejection, offline-probe/wrong-mode and missing optional
+fixture configuration diagnostics also remain. `diagnostic-audit.json` retains
+matches. Earlier focused failures (obsolete unsupported-command expectation,
+missing mock data directory, idle admission, formatting/Credo) remain in the
+parent artifact directory. The final source manifest, not those earlier runs,
+is the acceptance evidence. Whole-stack UBSan, physical-radio and target
+acceptance remain unperformed.
