@@ -664,3 +664,12 @@ recorded above. Next focus: context-preserving receive/Supervision behavior
    consumers, security-cache workflows and configuration/capability contracts.
 6. Validate physical classic/LR/S2 hardware, interrupted updates and actual
    ARM/Nerves releases. Only then revisit ZIPGateway retirement gates.
+
+## M0/M1 hardware-candidate lifecycle follow-on
+
+See `PARITY_M0_M1_REPORT.md` for the managed ABI-5 operation contract, confirmed
+cancellation, reset reconciliation, quiet helper stop/restart, serial ownership
+and host build lane. Target firmware/toolchain and physical hardware acceptance
+remain open. The upstream native mailbox remains the sole scheduler. Learn,
+complete controller application, inclusion metadata and secondary-controller
+work continue under M2–M4 of `PARITY_HARDWARE_BRINGUP_PLAN.md`.

@@ -37,6 +37,34 @@ remain. ZIPGateway will be retired only after
 parity, deployment and legacy-support gates are met. No deployed backend
 conversion or bidirectional database converter is required.
 
+## Native build candidate and lifecycle (ABI 5)
+
+For a clean three-repository checkout on the intended Linux host architecture:
+
+```sh
+ARTIFACT_DIR=/tmp/native-host-candidate bash scripts/build_native_candidate.sh
+```
+
+This creates a host release archive and source/target/hash/loader evidence.
+For ARM/Nerves, build in the actual consuming firmware project with explicit
+`MIX_TARGET`, `CARGO_BUILD_TARGET`, matching C compiler/linker/sysroot and
+`ZWAVE_CORE_SYSROOT`. Verify the extracted helper with
+`scripts/verify_native_artifact.py --target <rust-target> --mix-target <mix-target>
+--loader <expected-loader> <path-to-zwrap_port>`. The host build is not firmware.
+
+The native runtime exposes quiet planned stop/start/restart in
+`Grizzly.Backends.Zwrap`. `stop_native/0` returns busy rather than discarding
+accepted mailbox, transport, NM or directory work. Only a confirmed helper exit
+allows planned replacement. `management_status/0` returns active/last operation
+facts and readiness faults, not a durable history. The core owns management IDs
+and retirement. Cancel intent is not a terminal outcome: stop waits for the
+actual callback and native retirement, or remains busy/recovery-required.
+
+A `.host-transition` marker means an explicit destructive management operation
+or shutdown may be unresolved. Startup and automatic recovery fail closed.
+Reconcile the NCP identity/membership, native and application stores and helper
+exit before any manual marker handling. Do not remove it solely to boot.
+
 ## Native reset admission
 
 Set-default returns `{:error, :busy}` while native application/serial callbacks, protocol
