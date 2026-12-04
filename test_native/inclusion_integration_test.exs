@@ -4,6 +4,7 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
   alias Exqlite.Sqlite3
   alias Grizzly.Backends.Zwrap, as: Backend
   alias Grizzly.Backends.Zwrap.Directory
+  alias Grizzly.Backends.Zwrap.Recovery
   alias Grizzly.Report
   alias Grizzly.ZWave.Command
   alias Grizzly.ZWave.DSK
@@ -185,23 +186,38 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
         recover_inclusion: true
       )
 
-    for sql <- [
-          "DELETE FROM nodes WHERE nodeid=2",
-          "UPDATE nodes SET state=0 WHERE nodeid=2",
-          "UPDATE nodes SET mode=mode|256 WHERE nodeid=2",
-          "DELETE FROM endpoints WHERE nodeid=2 AND endpointid=0",
-          "UPDATE network SET nodeid=7"
+    for {sql, reason, node_id} <- [
+          {"DELETE FROM nodes WHERE nodeid=2", :membership_mismatch, 2},
+          {"UPDATE nodes SET state=0 WHERE nodeid=2", :node_state, 2},
+          {"UPDATE nodes SET mode=mode|256 WHERE nodeid=2", :node_deleted, 2},
+          {"DELETE FROM endpoints WHERE nodeid=2 AND endpointid=0", :root_endpoint, 2},
+          {"UPDATE network SET nodeid=7", :directory_identity, 1}
         ] do
       File.write!(context.directory_path, original)
       {:ok, db} = Sqlite3.open(context.directory_path, mode: :readwrite)
       :ok = Sqlite3.execute(db, sql)
       :ok = Sqlite3.close(db)
       changed = File.read!(context.directory_path)
-      assert {:error, _} = Zwrap.start(wrapped)
+
+      assert {:error, {:recovery_verification_failed, %{reason: ^reason, node_id: ^node_id}}} =
+               Zwrap.start(wrapped)
+
       assert File.read!(context.directory_path) == changed
       assert File.read!(read_marker) == "v1 acquiring read\nread-or-rollback\n"
       assert File.read!(transition) == "v1 inclusion pending\n"
     end
+
+    # The last mutation was a mismatched controller ID. Failed ordinary backend
+    # startup must leave a console-readable reason after its process exits.
+    assert {:error, {:error, {:recovery_verification_failed, %{reason: :directory_identity}}}} =
+             GenServer.start(Backend, Grizzly.Options.new(context.opts), name: Backend)
+
+    assert %{
+             backend_running?: false,
+             transition: :inclusion_pending,
+             last_startup:
+               {:error, {:recovery_verification_failed, %{reason: :directory_identity}}}
+           } = Recovery.status(Path.dirname(context.directory_path))
 
     File.write!(context.directory_path, original)
     {:ok, supervisor} = Grizzly.Supervisor.start_link(context.opts)

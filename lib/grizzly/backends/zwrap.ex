@@ -16,6 +16,7 @@ defmodule Grizzly.Backends.Zwrap do
   alias Grizzly.Backends.Zwrap.Journal
   alias Grizzly.Backends.Zwrap.Management
   alias Grizzly.Backends.Zwrap.Receiver
+  alias Grizzly.Backends.Zwrap.Recovery
   alias Grizzly.Backends.Zwrap.Statistics
   alias Grizzly.ZWave
 
@@ -193,6 +194,7 @@ defmodule Grizzly.Backends.Zwrap do
     if Code.ensure_loaded?(api) do
       paths = Module.concat([Zwrap, Controller]).resolve_core_paths(opts)
       path = paths.core_database_path
+      Recovery.record_startup(path, :starting)
 
       with {:ok, recovery} <- Directory.startup_recovery(path),
            {:ok, controller} <- api.start_link(recovery_options(opts, recovery)),
@@ -216,6 +218,7 @@ defmodule Grizzly.Backends.Zwrap do
             :ok
         end
 
+        Recovery.record_startup(path, :ready)
         Grizzly.Events.broadcast_event(:ready, true)
         epoch = make_ref()
         :persistent_term.put({__MODULE__, :epoch}, epoch)
@@ -242,8 +245,17 @@ defmodule Grizzly.Backends.Zwrap do
            receive_pending: MapSet.new()
          }}
       else
-        false -> {:stop, :identity_unavailable}
-        error -> {:stop, error}
+        false ->
+          Recovery.record_startup(path, {:error, :identity_unavailable})
+          {:stop, :identity_unavailable}
+
+        {:error, _} = error ->
+          Recovery.record_startup(path, error)
+          {:stop, error}
+
+        _ ->
+          Recovery.record_startup(path, {:error, :unexpected_startup_reply})
+          {:stop, :unexpected_startup_reply}
       end
     else
       {:stop, :zwrap_dependency_not_available}

@@ -4,6 +4,7 @@ defmodule Grizzly.NativeDirectoryTest do
   alias Exqlite.Sqlite3
   alias Grizzly.Backends.Zwrap.Directory
   alias Grizzly.Backends.Zwrap.Journal
+  alias Grizzly.Backends.Zwrap.Recovery
   alias Grizzly.Directory.Database
 
   defmodule Lease do
@@ -72,6 +73,24 @@ defmodule Grizzly.NativeDirectoryTest do
                :read,
                &Database.select_all(&1, "SELECT * FROM endpoints WHERE nodeid=256")
              )
+  end
+
+  test "console status is safe with no backend startup", %{path: path} do
+    dir = path <> "-status"
+    File.mkdir!(dir)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    db = Path.join(dir, "resource_directory.db")
+    File.write!(db <> ".host-transition", "v1 inclusion pending\n")
+    File.write!(db <> ".host-maintenance", "unexpected data")
+
+    assert %{
+             last_startup: :not_observed,
+             transition: :inclusion_pending,
+             maintenance: :unrecognized,
+             directory: {:error, :enoent}
+           } = Recovery.status(dir)
+
+    assert File.read!(db <> ".host-maintenance") == "unexpected data"
   end
 
   test "durable markers are exclusive and uncertain maintenance blocks transitions", %{

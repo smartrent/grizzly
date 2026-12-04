@@ -199,7 +199,11 @@ defmodule Grizzly.NativeProvisioningIntegrationTest do
     config = Zwrap.Controller.resolve_core_paths(wrapped).core_conf_path
     original_config = File.read!(config)
     File.write!(config, binary_part(original_config, 0, 6))
-    assert_recovery_refused(wrapped, path, journal, marker)
+
+    assert {:error, {:recovery_verification_failed, %{reason: :config_truncated}}} =
+             Zwrap.start(wrapped)
+
+    assert File.read!(journal) == marker
     assert byte_size(File.read!(config)) == 6
     File.rm!(config)
     assert_recovery_refused(wrapped, path, journal, marker)
