@@ -58,6 +58,7 @@ run c-sanitizers make test-host-bounds
 run c-tx-sanitizers make test-host-tx
 run c-maintenance-sanitizers make test-host-maintenance
 run c-serial-sanitizers make test-host-serial
+run c-directory-persistence-sanitizers make test-host-directory-persistence
 run c-suc-sanitizers make test-host-suc
 run c-init-settings-sanitizers make test-host-init-settings
 run c-node-list-sanitizers make test-node-list-reports CC=gcc

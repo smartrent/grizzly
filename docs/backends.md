@@ -204,8 +204,12 @@ and it must not be manually unlinked.
 An exact `v1 inclusion pending\n` marker, alone or with an exact read marker,
 can be retired on startup only when the strict existing-persistence checks
 also establish matching complete live classic/LR membership and settled
-nonvirtual RD records with root endpoints. This reconciles the current
-network, not the old inclusion outcome. No inclusion is replayed. Write
+nonvirtual RD records. A missing root endpoint in such a record is repaired
+transactionally as an incomplete interview, preserving node identity and
+security metadata. Listeners reinterview through the native probe engine;
+mailbox nodes retry on an actual wake. Node/endpoint writes and deletion use
+atomic SQLite transactions. This reconciles the current network, not the old
+inclusion outcome. No inclusion is replayed. Write
 journals (even `read-or-rollback`), malformed/unknown markers, other
 transitions and mismatches continue to block startup. Failed validation
 leaves recovery evidence intact. An active helper with a failed lease is not

@@ -45,11 +45,16 @@ Bounded v1 recovery: only the exact inclusion marker and no maintenance marker
 or an exact read-only marker can request settled-inclusion reconciliation.
 The isolated helper must own the persistence and UART, check the existing
 configuration, matching live NCP identity, database schema/integrity, complete
-classic/LR membership, settled node states and root endpoint presence before
-ordinary directory initialization. No original terminal outcome is inferred.
-A successful match permits retirement of the unchanged markers and normal
-startup. A failed match is still a recovery-required state, not repaired by
-this slice. Reboots during marker retirement must be safe to retry. Do not
+classic/LR membership and settled node states before ordinary directory
+initialization. If a matching node lacks its root endpoint, repair the cache
+transactionally using an empty, explicitly incomplete root and reinterview
+through the native probe engine (a real wake for sleepers). Preserve node
+identity, granted security, DSK and wake interval, without manufacturing
+capabilities or replaying inclusion. Node/endpoint replacement and deletion
+are atomic SQLite transactions. No original terminal outcome is inferred.
+A successful match/repair permits retirement of the unchanged markers and
+normal startup. A failed match is still a recovery-required state, not
+repaired by this slice. Reboots during marker retirement must be safe to retry. Do not
 qualify this as recovery of interrupted security exchange, a changed Home ID,
 missing keys, incomplete interviews, arbitrary DB writes or all management
 phases. Remove inherited automatic factory-reset-on-invalid-identity behavior;

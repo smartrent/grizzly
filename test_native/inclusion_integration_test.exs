@@ -187,10 +187,10 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
       )
 
     for {sql, reason, node_id} <- [
-          {"DELETE FROM nodes WHERE nodeid=2", :membership_mismatch, 2},
+          {"DELETE FROM nodes WHERE nodeid=2; DELETE FROM endpoints WHERE nodeid=1 AND endpointid=0",
+           :membership_mismatch, 2},
           {"UPDATE nodes SET state=0 WHERE nodeid=2", :node_state, 2},
           {"UPDATE nodes SET mode=mode|256 WHERE nodeid=2", :node_deleted, 2},
-          {"DELETE FROM endpoints WHERE nodeid=2 AND endpointid=0", :root_endpoint, 2},
           {"UPDATE network SET nodeid=7", :directory_identity, 1}
         ] do
       File.write!(context.directory_path, original)
@@ -220,6 +220,9 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
            } = Recovery.status(Path.dirname(context.directory_path))
 
     File.write!(context.directory_path, original)
+    {:ok, db} = Sqlite3.open(context.directory_path, mode: :readwrite)
+    :ok = Sqlite3.execute(db, "DELETE FROM endpoints WHERE nodeid=2 AND endpointid=0")
+    :ok = Sqlite3.close(db)
     {:ok, supervisor} = Grizzly.Supervisor.start_link(context.opts)
     Process.unlink(supervisor)
     Grizzly.subscribe(:native_event)
@@ -239,7 +242,7 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     refute File.exists?(Directory.journal(context.directory_path))
     refute File.exists?(context.directory_path <> ".host-transition")
     assert {:ok, [1, 2]} = Grizzly.Network.get_all_node_ids()
-    assert {:ok, %{id: 2}} = Directory.get_node(2)
+    assert {:ok, %{id: 2, state: :done}} = Directory.get_node(2)
     context = %{context | controller: controller}
 
     post(context, "/api/network/learn", ~s({"index":0,"mode":"exclusion"}))
@@ -252,6 +255,99 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     assert Command.param!(removed, :node_id) == 2
     await_idle(context.controller)
     assert {:ok, [1]} = Grizzly.all_node_ids()
+  end
+
+  @tag controller_id: 7, mailbox_fixture: true
+  test "missing root repair preserves a sleeping node and reinterviews on its actual wake",
+       context do
+    controller = context.controller
+
+    assert :ok =
+             Zwrap.apply_node_interview(controller, %{
+               node_id: 2,
+               mode: 4,
+               wake_up_interval: 600,
+               manufacturer_id: 271,
+               product_type: 1,
+               product_id: 2,
+               dsk: <<99::128>>,
+               endpoints: [%{endpoint_id: 0, endpoint_info: <<16, 1, 0x84, 0x72>>}]
+             })
+
+    assert :ok = Zwrap.unblock_node_probe(controller)
+    await_idle(controller)
+    assert {:ok, %{state: :done}} = Directory.get_node(7)
+    identity = Map.drop(Backend.identity(), [:epoch])
+    assert {:ok, %{id: 2, wake_up_interval: 600, dsk: %DSK{} = dsk}} = Directory.get_node(2)
+    keys = :crypto.hash(:sha256, :erlang.term_to_binary(Grizzly.network_keys()))
+    for key <- Registry.keys(Grizzly.Events, self()), do: Registry.unregister(Grizzly.Events, key)
+    Supervisor.stop(Grizzly.Supervisor)
+    path = context.directory_path
+    read_marker = Directory.journal(path)
+    transition = path <> ".host-transition"
+    File.write!(read_marker, "v1 acquiring read\nread-or-rollback\n")
+    File.write!(transition, "v1 inclusion pending\n")
+    {:ok, db} = Sqlite3.open(path, mode: :readwrite)
+    assert :ok = Sqlite3.execute(db, "DELETE FROM endpoints WHERE nodeid=2 AND endpointid=0")
+    assert :ok = Sqlite3.close(db)
+
+    # Recover with a normal unblocked probe configuration. The sensor is
+    # still asleep; its placeholder must not be presented as interviewed.
+    opts =
+      Keyword.update!(
+        context.opts,
+        :zwrap_options,
+        &Keyword.put(&1, :node_probe_autostart_block, false)
+      )
+
+    {:ok, supervisor} = Grizzly.Supervisor.start_link(opts)
+    Process.unlink(supervisor)
+    Grizzly.subscribe(:native_event)
+    controller = Backend.controller()
+    context = %{context | controller: controller}
+    await_idle(controller)
+    assert Backend.ready?()
+    assert Map.drop(Backend.identity(), [:epoch]) == identity
+    assert :crypto.hash(:sha256, :erlang.term_to_binary(Grizzly.network_keys())) == keys
+    assert {:ok, [2, 7]} = Grizzly.Network.get_all_node_ids()
+
+    assert {:ok, %{id: 2, wake_up_interval: 600, dsk: ^dsk, state: :probe_fail}} =
+             Directory.get_node(2)
+
+    assert {:ok, %Report{command: incomplete}} = Grizzly.Node.get_info(2, max_age: :infinity)
+    assert Command.param!(incomplete, :status) == :not_responding
+    refute File.exists?(read_marker)
+    refute File.exists?(transition)
+
+    # Simulate power loss after the durable placeholder repair but before its
+    # journal retirement. The next boot must accept the same incomplete record.
+    for key <- Registry.keys(Grizzly.Events, self()), do: Registry.unregister(Grizzly.Events, key)
+    Supervisor.stop(Grizzly.Supervisor)
+    File.write!(read_marker, "v1 acquiring read\nread-or-rollback\n")
+    File.write!(transition, "v1 inclusion pending\n")
+    {:ok, supervisor} = Grizzly.Supervisor.start_link(opts)
+    Process.unlink(supervisor)
+    Grizzly.subscribe(:native_event)
+    controller = Backend.controller()
+    context = %{context | controller: controller}
+    await_idle(controller)
+
+    assert {:ok, %{id: 2, wake_up_interval: 600, dsk: ^dsk, state: :probe_fail}} =
+             Directory.get_node(2)
+
+    refute File.exists?(read_marker)
+    refute File.exists?(transition)
+
+    wake_device(context)
+
+    assert_receive {:grizzly, :native_event,
+                    %{event: :rd_probe_event, fields: %{node_id: 2, event: :node_probed}}},
+                   15_000
+
+    await_idle(controller)
+    assert {:ok, %Report{command: complete}} = Grizzly.Node.get_info(2, max_age: :infinity)
+    assert Command.param!(complete, :status) == :ok
+    assert {:ok, %{id: 2, wake_up_interval: 600, dsk: ^dsk, state: :done}} = Directory.get_node(2)
   end
 
   @tag controller_id: 1, foreign_removal_fixture: true
