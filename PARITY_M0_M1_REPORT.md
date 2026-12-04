@@ -471,3 +471,71 @@ attempt should supply `RingLogger.grep(~r/\[Zwrap exclusion\]/)` and
 NCP failure from a rejected removal-progress callback or `DONE` mapped to
 failure because no local node ID was recorded. The hardware exclusion cause
 remains open pending those observations.
+
+### Confirmed foreign exclusion completion defect and repair
+
+The user's next physical trace established the root cause, rather than a
+possible timeout or controller rejection. Operation 1 received matching
+Serial API callbacks `READY` (1, len 8), `NODE_FOUND` (2, len 8),
+`REMOVING_END_NODE` (3, len 29, two-byte node ID zero, NIF length 21),
+and `DONE` (6, len 29) after 4,815 ms. There was no pending cancellation.
+The native code then logged `mapping DONE to FAILED: no local node recorded`
+and emitted status 7, node zero, cancelled false. The operation retired
+normally; Grizzly recorded `outcome: :failed`, `fault: nil`.
+
+M1's cancellation guard incorrectly used a nonzero local node ID as proof
+that removal had begun. The real NCP callback sequence demonstrates general
+exclusion without a local node ID. Piston already has a successful node-zero
+exclusion path and does not call local device cleanup for that result.
+Core `926b7f6` separates the operation-scoped removal-progress flag from the
+local ID. Matching REMOVING_END_NODE/REMOVING_CONTROLLER followed by DONE
+reports success for zero with no RD deletion or mailbox purge. DONE without
+removal progress remains failure, including a confirmed stop; a genuine
+FAILED remains failure. Explicit stop is refused after removal progress,
+including zero, and a success racing earlier stop intent remains success.
+Invalid nonzero IDs are not interpreted as successful foreign removal.
+No new API, ABI, host scheduler, or Piston patch is needed.
+
+Focused validation `/tmp/zwrap-foreign-exclusion.3FMgiv`:
+
+- `failing-before-unit-03.log` fails the success assertion for the actual
+  observed callback shape, using synthetic NIF bytes. Earlier test-harness
+  setup failures (missing include and mock zero-length capability read) are
+  retained separately. The corrected strict serial ASan/UBSan/leak unit test
+  passes, covering zero-ID completion, stale progress, found without removal,
+  cancellation, racing stop intent, busy after removal, genuine failure,
+  and invalid IDs. Only the deliberate fatal-assertion self-check remains.
+- Grizzly regression `1d28652` replays the observed metadata through the real
+  helper and public inclusion coordinator, proves exactly one successful
+  node-zero report and matching retirement, stable identity, unchanged local
+  membership and node record, cleared transition journal and subsequent
+  genuine cancellation. An initial test raced delivery against InclusionServer
+  status update; the new test explicitly synchronizes with that server turn.
+- Six selected real-helper fake-NCP exclusion flows pass normal and address-
+  sanitized builds (classic, S2, US/EU LR, empty NIF and cancellation).
+- 38 Rust tests, 64 wrapper tests, trace-enabled forwarding regression, 86
+  native Grizzly tests, 1,196 legacy tests plus 53 doctests (six excluded),
+  strict Credo, Clippy, both production releases and both consumer builds pass.
+  The first wrapper trace invocation used old dev BEAMs; the correct test
+  environment passes. The initial legacy S2 test raced report delivery
+  against persistence despite a 10ms sleep. Test-only `320eae6` replaces that
+  sleep with an InclusionServer barrier in both S2 persistence tests; no
+  legacy runtime change or assertion relaxation. The legacy suite and builds
+  were rerun after this change. Manifests confirm that only that legacy test
+  changed after the other gates. These are focused regressions, not a new
+  complete host matrix.
+- Both Macaw dev/prod AArch64 cross-helpers pass ABI/ELF/loader checks. Dev
+  hash `c8b3ef53974e06cfa12ff0e600e415cb9c9433bb87412678724512c80654352f`;
+  prod hash `323ddcd8ceb6208604d4a0e1d9dc44e553b03a89dc4e259d73f375f8ded793b8`.
+  Dev includes the foreign completion trace; prod does not. Source manifests
+  `source-before.json`/`source-after-first-validation.json` and
+  `final-source-before.json`/`final-source-after.json` match within each run.
+
+Validated implementation revisions: core `926b7f692e8985627dc298f515a190244a6f42cd`,
+Zwrap `2e3f880e838c238a101012bcfc18651ed8962fd4`, Grizzly
+`320eae6d82fb3f66c7b1c08b214abcfa006fd4fe` (native tests on parent `1d28652`),
+Hub `816a72c32bb8338f5821cd279fa4e0eaa9ef1d57`. Normal dev firmware rebuild
+is sufficient. Physical acceptance of the corrected result remains pending.
+The device from the reported trace may already be unpaired; do not reset the
+controller or expect another exclusion of that device to reproduce the same
+successful removal sequence.
