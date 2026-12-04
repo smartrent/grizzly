@@ -816,3 +816,72 @@ with existing lab stores. Verify automatic recovery of all four real/local
 nodes, complete sensor description and communication, actual Piston and
 Macaw gRPC readiness. General independent IEx audit/repair/resume and the
 remaining R1–R5 deployment gate are still open.
+
+### Physical lock descriptor granted-key metadata gap
+
+Macaw node 8 communicated successfully (including genuine Supervision success
+and later reports). Configuration requests returned genuine Supervision
+`:fail`, not radio timeouts; no configuration values, grant/receive rules or
+Supervision handling were changed. All three manufacturer sources (existing
+RD, direct Manufacturer Specific RF report and Piston store) agreed:
+manufacturer 912, product type 4104, product 4433. Native interview was
+complete and FLiRS, not failing; the actual 29-byte class list fit within the
+old inclusion CC bound. Configuration and Door Lock appeared in secure
+supported classes. The actual cached granted-key mask was 132 (`0x84`),
+while Piston's `:granted_keys` lookup was `:not_found` and its descriptor
+reported `network_key: :unknown`, despite `security: :secure`. The fetched
+Piston model definitions do not have a matching product-specific entry; the
+external model catalogue and exact product configuration requirements have
+not been verified. Correct descriptor propagation is necessary but not proof
+of model recognition or configuration success.
+
+Core `9195a47` copies the actual key/KEX report trailer after the declared
+node-info length (including classic and LR forms), with complete trailer
+bounds, independent of the legacy 35-byte command class copy. The existing
+callback struct tail fields preserve key metadata presence, mask and KEX
+code, rather than copying requested/approved grants or DSK bytes. `0d9fc2c`
+forwards optional mask/code via Rust events, nil when absent. `bfac1fa`
+decodes valid actual masks to the public Grizzly node-add status grant list
+and known KEX result, preserving unknown raw KEX code. Actual accepted
+public S2 inclusion stores the reported grant list. The old inclusion class
+copy cap remains a separate item, not implicated by the observed lock list.
+Hub `47619152` adds an exact third overlay stage. During normal recovery of
+complete native node descriptions it reconciles missing/different Piston
+granted-key metadata from the actual mask, skips virtual devices, rejects
+unavailable/invalid masks without fabricating grants, and avoids duplicate
+writes for identical metadata. It does not change the network's security
+state or require re-inclusion/manual store edits. Previously cached
+application descriptors for sleeping devices may need separate refresh work;
+FLiRS descriptions are obtained live by Piston.
+
+Focused evidence `/tmp/zwrap-granted-keys.T1gKPA`:
+
+- Strict `test-node-add-reports` passes for classic/LR trailers, a complete
+  mask 132 after more than 35 declared CC bytes, zero grants with nonzero KEX
+  code, and incomplete trailer absence. No sanitizer findings. Actual helper
+  autonomous classic/LR completion tests verify masks 4/2. New explicit
+  simulated S2 lifecycle verifies the public grant list, KEX result,
+  inclusion storage and subsequent cached mask. Scripted example reproduces
+  the observed 132 metadata handoff.
+- Piston overlay integrity/idempotence/compilation tests pass for all four
+  exact supported file pairs. Actual host startup smoke with prior overlay
+  reaches device readiness but fails the missing-grants assertion
+  (`piston-prior-02`); final overlay observes the real local controller
+  cache and restores the missing metadata, with actual Piston/virtual
+  readiness unchanged (`piston-final`). This specific smoke validates the
+  recovery mechanism on the local controller, not a physical enrolled lock.
+  Earlier smoke command had an incorrect source path; retained separately.
+- 93 native, 64 wrapper, 38 Rust, 1,196 legacy plus 53 doctests (six excluded),
+  strict Clippy and Credo pass. Macaw dev helper ABI/ELF/loader verified,
+  SHA-256 `0185fe9c1c38dc37f0e1abf285bd3de6330a8c0cb725ddae84543c222cc46fde`.
+  Validated and committed source manifests retained. Focused slice, no full
+  matrix, complete firmware or physical lock acceptance claim.
+
+Validated source core `9195a47317d703d74d7ea9cbb8055f61a761750b`, wrapper
+`0d9fc2ccd5891b969c6d0165959fa623c06ad9dd`, Grizzly
+`bfac1fa1a3b65251456d90bb3e0f1a2566dedb14`, Hub
+`47619152da68c3f1e7acf8cc739fe8e9dd4ef209`. Rebuild normal Macaw firmware
+with existing data, verify node 8's Piston key names and `network_key`
+are now accurate, then check actual model recognition. Independently audit
+model-specific configuration against authoritative product information if
+Supervision failures remain; never override the device's failure result.
