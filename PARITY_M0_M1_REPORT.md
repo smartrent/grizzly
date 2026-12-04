@@ -660,3 +660,74 @@ configuration; failed ordinary startup retains a console-readable reason.
 The successful marker-pair reconciliation still passes. This is a diagnostic
 slice, not new complete parity/recovery acceptance. The observed physical
 failure remains open pending the additional evidence.
+
+### Missing persisted root endpoint after physical inclusion
+
+The next Macaw diagnostic confirmed `:root_endpoint`, node 6, with both
+existing journals, 40,960-byte directory, 197-byte config and 15-byte
+provisioning store. The earlier settled-membership gate rejected this missing
+cache row. The native directory writer also has a concrete torn-write window:
+it deletes the node and endpoints and inserts their replacements in separate
+autocommit statements, with several callers pre-deleting the old rows. A
+power cut after inserting the node but before the root insert can create the
+reported shape. The exact physical timing of that write is not known.
+
+Core `a2d4ee5` makes node/endpoint replacement and deletion single SQLite
+savepoint transactions with checked SQL outcomes and FULL synchronous mode;
+callers no longer pre-delete before rewriting. Failure rolls back and faults
+the helper instead of reporting completed persistence. Strict reconciliation
+now verifies the complete live inventory and all existing settled node rows
+before repairing missing roots in a transaction. It creates empty incomplete
+root records, marks interview incomplete, clears stale just-added probe
+intent (no replay of inclusion settings), preserves node ID, DSK, security,
+mode, WUI and other existing metadata. Listening nodes re-probe normally;
+mailbox nodes use their actual native awake session for at most one incomplete
+root interview attempt per wake. RD retains the sole interview engine and
+native mailbox retains scheduling ownership. Import orders endpoints by ID
+and reuses existing endpoints on rediscovery. Empty SQLite blobs are handled
+without null-pointer memcpy; failed reads/allocations do not masquerade as
+absent nodes. No new RF membership, security or capability facts are invented.
+`6999e25` forwards the bounded root-repair log without broad traffic logging.
+
+Focused evidence `/tmp/zwrap-root-recovery.NMjxWC`:
+
+- `failing-before.log` reproduces the exact root-endpoint startup failure with
+  the prior helper and an enrolled simulated sleeping node. The new
+  actual-helper regression restores the node, same identity, key fingerprint,
+  DSK metadata and 600-second wake interval, reports incomplete cached info,
+  reboots again before a wake (reinserted exact marker pair), then completes a
+  genuine RD interview after actual simulated root WUN. Listener recovery also
+  completes; a membership mismatch with another missing root still leaves
+  the original DB/markers unchanged. Initial fixture setup blocked its own
+  controller interview; unblocking it established the expected settled local
+  record before constructing the interrupted-state test.
+- New strict C `test-host-directory-persistence`, added to validation matrix,
+  injects an endpoint insertion failure and a real child-process exit between
+  inserts on a file-backed SQLite DB: previous complete rows survive. A
+  triggered root repair failure rolls back; repeated repair is idempotent and
+  preserves security/DSK/mode/WUI. Reading the blank root initially exposed
+  UBSan null-source zero-length memcpy; corrected and retained the failure
+  evidence, strict test then passes. This is process-crash simulation, not
+  physical storage power-cut certification.
+- All twelve strict C gates, including reduced mailbox/node-list, pass. The
+  first multi-gate invocation reached its wall-time budget after ten gates;
+  the unchanged-source reduced build checks completed separately. Six
+  selected normal and six address-sanitized fake NCP flows pass (classic,
+  LR, SmartStart, S2 and reset). Audit of 44 strict/simulator logs found no
+  sanitizer findings; deliberate assertion self-checks at
+  `tests/unit/test_directory_persistence.c:35` and `test_serial_tx.c:580`.
+- 91 native Grizzly, 64 wrapper, 38 Rust, 1,196 legacy plus 53 doctests
+  (six excluded), strict Credo/Clippy, both production releases and consumer
+  builds pass. Macaw dev/prod AArch64 helpers pass ABI/ELF/loader validation:
+  dev `558966298c29df00e97f1efca0f4a74011008ae0a4ed3cb2fd79a29cc4c64551`,
+  prod `b5daca12c0d950dedf857f04a00a674ac80b978cf37ec1e3e305bb832393c15e`.
+  Before/after four-source manifests match. These are focused regressions,
+  not a new full fake-NCP matrix or physical acceptance.
+
+Validated revisions: core `a2d4ee541ef2c3a1f2afbcebf8092681e97ff2ca`,
+Zwrap `6999e25922ab8d4bbdf97b971aead55951887681`, Grizzly
+`9897a4c69e3f422972841c18c523705414583c1a`, Hub
+`b65e936e38a02ce69f6df0fbf66efb6e4f4ae3f2`. Rebuild with the existing data
+and journals, expect root repair and reconciliation logs, wake the actual
+sensor if needed and observe Piston readiness. Physical sensor recovery and
+general IEx audit/repair/resume remain open.
