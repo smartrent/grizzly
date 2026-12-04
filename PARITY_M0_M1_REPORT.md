@@ -539,3 +539,94 @@ is sufficient. Physical acceptance of the corrected result remains pending.
 The device from the reported trace may already be unpaired; do not reset the
 controller or expect another exclusion of that device to reproduce the same
 successful removal sequence.
+
+### Completed-inclusion power-off failure; mandatory recovery milestone
+
+Exclusion and subsequent sensor inclusion/configuration succeeded physically.
+The user powered off the Macaw about one minute after the web interface
+showed configuration complete. Next boot failed with
+`{:error, :directory_recovery_required}`. On-device inspection found both:
+
+```
+resource_directory.db.host-maintenance: v1 acquiring read\nread-or-rollback\n
+resource_directory.db.host-transition: v1 inclusion pending\n
+```
+
+The user explicitly requires every interrupted state to have a path to a
+fully booting hub rather than permanent `Piston not ready`. This is now a
+mandatory recovery milestone, `PARITY_RECOVERY_PLAN.md`, not an optional
+post-parity diagnostic feature. It distinguishes recoverable automatic
+normal readiness from usable, explicitly degraded boot when essential
+hardware or persisted security material is unavailable. The entire state
+matrix, including recovery interrupted again, and the Hub/Piston availability
+refactor remain open. The current repair is R0, not completion of that gate.
+
+Two deterministic Grizzly regressions demonstrate defects in the previous
+journal protocol: a reserved directory worker can be overtaken before its
+marker exists; a definite wrapper `:maintenance_active` non-submission then
+leaves a pending inclusion marker. Both fail before and pass after the fix.
+They are possible explanations, not proof of the physical marker's origin.
+File sync alone also did not sync directory metadata across power loss.
+`ffe7dbd` serializes journaled NM admission against directory reservations,
+retains cancelled worker ownership until monitored death, handles known
+non-submission, syncs marker file and parent directory on creation and parent
+on retirement, and logs management record/rejection/retirement.
+
+Existing markers require more than prevention. Internal additive ABI-5 bit 8
+`recover_inclusion: true` is mutually exclusive with interrupted-read bit 7.
+The wrapper checks exact inclusion and optional read marker under exclusive
+persistence ownership. Native strict startup checks existing config (including
+last key slot presence), matching actual identity/schema, SQLite integrity and
+required tables. Before normal datastore initialization it compares complete
+classic/LR NCP membership (excluding actual classic virtual nodes) against
+settled existing directory records with root endpoints. Missing, deleted,
+nonmatching or in-progress records fail validation. Settled failed-interview
+states are not promoted to healthy devices. Grizzly retires unchanged markers
+only after successful initialization and identity/role readback, read marker
+first. No old inclusion success is synthesized. Invalid identity/bitmap reads
+no longer permit implicit NCP factory reset or empty membership cleanup.
+Actual interrupted security exchange, write/reset/exclusion and other markers,
+provisioning/NVM corruption repair, durable application metadata, full
+reconciliation and independent degraded hub startup are still unqualified.
+
+Focused validation `/tmp/zwrap-journal-durability.IHUvAp`:
+
+- Retained both failing-before journal race/rejection tests. Actual-helper
+  regression includes a node, retains a provisioning entry and key fingerprint,
+  reboots with the exact two observed markers, preserves membership, identity,
+  local node record and provisioning identity, and can subsequently exclude.
+  Missing/incomplete/deleted node, missing root endpoint and identity mismatch
+  are rejected without clearing the DB or either marker. Truncated config
+  with a valid header is also rejected. Early test harness shutdown was caused
+  by a test Registry subscription and corrected using explicit unregistration.
+- Strict serial unit checks valid classic/LR identity and invalid/short ID
+  responses; any automatic set-default request would fail the fixture.
+  Eleven strict C gates pass, including reduced mailbox/node-list. Six selected
+  normal and six address-sanitized fake NCP flows pass (membership, local/LR
+  exclusion, S2/reset). 43 strict/simulator logs audited, no sanitizer finding,
+  deliberate `tests/unit/test_serial_tx.c:580` assertion only.
+- 38 Rust, 64 wrapper, 89 native Grizzly, 1,196 legacy tests and 53 doctests
+  (six excluded) pass. Formatting, Clippy, strict Credo, both assembled host
+  releases and consumer builds pass. Initial Credo-only parentheses issue
+  fixed by `ced0621`; earlier runtime results apply to unchanged behavior,
+  and the seven directory tests and build gates reran afterward.
+- Existing controller-only actual Piston smoke ran two successive boots with
+  the exact marker pair before the second. Observed `Reconciled pending inclusion
+  against existing controller membership`, `Inclusions fully recovered`,
+  actual Hub and controller device readiness, both markers gone. This is not
+  a physical sensor or full thermostat/UI acceptance; the enrolled-node
+  recovery is covered separately by the actual-helper Grizzly regression.
+- Macaw AArch64 dev/prod helper cross builds verified ABI/ELF/loader. Dev hash
+  `55ca2f2213f334edea6d16ecdffa81d13fcb2625c4c02e801b16527ace22c2ab`;
+  prod `4212e95d0da214b8d07dfcf1d1e49495b1cfad8e4d74a58724af79d9561654fc`.
+  Before/after source manifests match for each validation interval. Only
+  syntax-only Grizzly lint fix differs between those intervals. No full
+  firmware build or complete fake-NCP matrix claimed in this follow-up.
+
+Revisions: core `992a21c642385d1e948721592227e9285419b9fe`, Zwrap
+`15b8f50dc36b31e4f3e393682781a7cfaea8baae`, Grizzly
+`ced06216c135f386bbe02a7ed67522198a19e408`, Hub
+`83ca10b2b877f1c113e65c94fd7ae70972e11f62`. User should rebuild normal dev
+firmware, preserve both existing journals and data, and verify actual
+reconciliation and Piston/device readiness. Physical R0 acceptance remains
+pending; comprehensive recovery R1–R5 is a deployment blocker.
