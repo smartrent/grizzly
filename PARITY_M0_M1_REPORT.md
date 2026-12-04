@@ -731,3 +731,88 @@ Zwrap `6999e25922ab8d4bbdf97b971aead55951887681`, Grizzly
 and journals, expect root repair and reconciliation logs, wake the actual
 sensor if needed and observe Piston readiness. Physical sensor recovery and
 general IEx audit/repair/resume remain open.
+
+### Physical root recovery and Piston local-device startup follow-up
+
+Macaw subsequently reported `Recovery.status` with `last_startup: :ready`,
+`backend_running?: true`, and both journals absent. Node 6's actual cached
+report was `:ok` after wake, including its secure Manufacturer Specific and
+Wake Up command classes. Native membership/directory recovery is physically
+confirmed for this case. Piston initially built the sensor's description from
+the incomplete placeholder (incorrect unsupported-CC warnings). After wake,
+node 6 was individually ready but Hub readiness was still false. Controller
+inventory was `[1, 6, {:virtual, 1}, {:virtual, 2}]`, ready IDs `[1, 6]`.
+The two registered local devices, not missing RF membership, blocked that
+readiness gate. The existing Hub recovery loop deliberately skipped virtual
+IDs, assuming registration notification always initialized their services.
+The exact physical ordering/loss of that notification was not captured.
+
+An IEx recovery invocation of `Piston.Hub.new_device_included/2` using actual
+registered local reports (not a fabricated ready event) was accepted for
+both missing services. User subsequently confirmed both DeviceRegistry ready
+checks and HVAC thermostat ID `{:virtual, 1}`. Later logs showed actual
+thermostat/occupancy GET values after an initial request backlog and timeouts.
+Full physical Hub/gRPC readiness after that invocation has not yet been
+reported. See Macaw bringup guide for the older-firmware console procedure.
+
+- Core `ebf0201` reports `interviewComplete` from the same RD owner turn as
+  the cached description, using a completed probe, valid root and settled
+  state, not simply an RF-health status. A previously interviewed failing
+  node can remain describable with `:not_responding`. Non-inclusion incomplete
+  interviews retry at a real wake even after a failed attempt stored a partial
+  NIF; no host RF scheduler or inclusion replay. `04a54fb` copies the boolean
+  into wrapper events. `882836d` preserves it in Grizzly reports; only `:ok`
+  plus complete data updates application storage. Native virtual registration
+  rolls back the registry entry if its application handler raises, so the
+  caller's normal retry can succeed.
+- Hub `e9bbe9ac` adds an exact upgrade to the existing native-only Piston
+  overlay. Both pristine and readiness-only dependency revisions upgrade
+  through verified intermediate/result hashes. Hub recovery reads registered
+  virtual descriptions instead of skipping them, and preserves local device
+  metadata. Physical recovery waits for complete native descriptions; it
+  observes the cache with one tagged five-second retry per pending node and
+  does not initiate an RF interview. Existing service completion handling
+  retains genuine readiness, includes endpoint IDs and deduplicates them;
+  late virtual completion is tracked in Controller inventory. The normal
+  HVAC and Piston readiness checks remain intact.
+
+Focused validation `/tmp/zwrap-piston-devices.HnCW1v`:
+
+- Actual host Piston services with two pre-registered local test devices and
+  a live helper/controller-only simulator: readiness-only overlay failed the
+  full Hub-ready assertion (`smoke-prior-02`); final overlay recovered both,
+  reached genuine Hub/DeviceRegistry readiness, and recovered a third device
+  via the ordinary late registration handler (`smoke-final`). No RF reset or
+  controller identity change. Host test uses simulated local-device behavior
+  and clock, not physical HVAC. Earlier smoke fixture incorrectly assumed
+  registry iteration order; corrected to compare actual sorted membership.
+  Checked-in `scripts/test_native_piston_device_recovery.exs` is the smoke
+  input; runner/compiled module evidence retained in artifact directory.
+- Six isolated controller/overlay tests pass from each of the three supported
+  source revisions; unknown edits rejected and cached compilation invalidated.
+- Native suite 92 tests, wrapper 64, Rust 38, strict Clippy/Credo, legacy 1,196
+  plus 53 doctests (six excluded), strict C TX/mailbox/directory-persistence
+  gates pass. Sleeping-node actual-helper case includes a partial nonblank
+  cache after a second interruption, current-helper successful interview on
+  wake, and a reboot with a simulated settled failing member whose complete
+  command-class description survives. An intermediate regression matched an
+  unqualified probe event across helper replacement and observed incomplete
+  status too early; completion assertion now pins the actual helper PID.
+  Focused and full native tests pass with this stronger correlation. Initial
+  final validation exhausted tmpfs (compiler/filesystem failures); retained
+  logs and relocated earlier evidence directories to workspace filesystem
+  with original paths preserved via symlinks. Subsequent build/test runs pass.
+- Macaw dev AArch64 helper verified ABI 5, ELF 183/class 2, and loader,
+  SHA-256 `9d714096aae1ef8b5f849bf501c02c48f38c91649bb25174459c9e734457e199`.
+  Native/core/helper sources remain unchanged after this cross build; later
+  Grizzly storage guard and test assertions were validated in the final
+  native/legacy suites. No firmware assembly or new full matrix claim.
+
+Validated core `ebf02018ec6663ee78dd0ff8d56568e6ab37e2cd`, wrapper
+`04a54fb5b38cc4888c49d31bc72a5ad1aa86411e`, Grizzly
+`882836dd69d1b157c8901d42b8faf7242bb89fd6`, Hub
+`e9bbe9ac03f649467f6de8e17f658526623c3f43`. Rebuild normal Macaw dev firmware
+with existing lab stores. Verify automatic recovery of all four real/local
+nodes, complete sensor description and communication, actual Piston and
+Macaw gRPC readiness. General independent IEx audit/repair/resume and the
+remaining R1–R5 deployment gate are still open.
