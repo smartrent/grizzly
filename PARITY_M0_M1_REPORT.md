@@ -346,3 +346,90 @@ for boot messages and read-only IEx checks. Do not reset the network, bypass
 readiness, or remove a recovery journal to force the UI to start. Move the
 readiness changes into the authoritative Piston repository and remove the
 temporary overlay when the corresponding release is available.
+
+## Macaw second boot: interrupted read-only maintenance recovery
+
+The user reported successful first boot, then `:directory_recovery_required`
+on reboot. On-device read-only inspection identified exactly:
+
+```
+/data/zwrap-lab/resource_directory.db.host-maintenance
+v1 acquiring read
+read-or-rollback
+```
+
+The original journal gate treated every interrupted lease like a possibly
+committed host write. Here the SQL reader had closed the connection and
+recorded the no-write outcome, but the native lease release/marker retirement
+had not completed. No actual destructive transition was reported. The
+missing PropertyTable file warnings are not the startup failure.
+
+Implemented bounded recovery for the two exact v1 interrupted-read journal
+states. Native reads use actual SQLite read-only open flags, not just
+`query_only`. A new helper holds a persistent, exclusive OS advisory owner
+lock for its database, separately from the physical serial lock. It rechecks
+journals after acquiring the lock; conflicting live persistence owners are
+refused. The lock file is not itself a journal and must not be unlinked.
+The additive ABI-5 initialization setting `recover_read_only: true` (bit 7)
+requires the existing current NVM magic/version and prevents recreating the
+configuration. After reading actual NCP identity, the native core reopens
+the existing resource directory without creating/clearing it, checks identity,
+schema, required tables and SQLite `quick_check`. Only then does ordinary
+startup continue. Grizzly checks successful initial identity/role readback
+and removes the unchanged read marker before publishing readiness.
+The strict option is one-shot, not retained for later explicit reset.
+
+Write journals, malformed/unknown read markers, any transition journals,
+missing/corrupt/mismatching persistence, and a failed recovery remain
+fail-closed. No automatic resumption of an old active lease or destructive
+management replay is introduced. This is not broad power-loss or NVM/
+provisioning store repair; ordinary native initialization remains responsible
+for the other stores and application/radio settings. Existing installations
+must not mix old and new helper ownership or share persistence with another
+backend. No on-device journal was deleted by the assistant.
+
+Accepted host validation: `/tmp/zwrap-read-recovery.wnNfY2/full-matrix-02`,
+exit 0, matching before/after clean source manifests:
+
+| Repository | Revision |
+| --- | --- |
+| Grizzly | `71411ccd9630f21a204866d8b0219de7e5831e69` |
+| Zwrap | `1aa92875b04ca1625a728177f682b4fd5c1911eb` |
+| Core | `6ee65afd6e35c6e2cce13aeaac979fa60721d5cf` |
+
+The first matrix rejected the newly assigned initialization mask bit in a
+historical unknown-bit fixture. `6ee65af` updates that fixture to the next
+unknown bit; strict C settings tests still reject unknown bits. All eleven
+strict C checks, legacy serial compile, 55 normal/55 address-sanitized fake
+NCP cases (one skip each), two reduced cases, 38 Rust, 63 wrapper, 85 native
+Grizzly and 1,196 legacy tests plus 53 doctests (six excluded) passed.
+Formatting, Credo, Clippy, both production releases and consumer-configured
+builds passed. Scan of 215 logs found no sanitizer finding or unexpected
+crash; the deliberate serial assertion remains, as do the 300 known reset SQL
+initialization diagnostics in 60 simulator logs. Five further occurrences of
+the same diagnostic are in wrapper initialization logging. No SQL recovery
+or certification claim is inferred from them.
+
+Actual-helper regressions kill a reader while a directory lease is held,
+replace the helper, and recover both acquiring and completed-read markers.
+They check unchanged controller identity, node/endpoint cache, full NCP
+membership, provisioning identity and key fingerprint (without outputting
+keys). A second live helper cannot acquire the same persistence. Strict
+startup rejects altered identity/schema, corrupt/missing DB or missing
+configuration without creating/clearing those files or deleting the journal.
+
+Piston startup smoke with the actual host Piston/Hub device recovery services
+and real native helper passed twice against the same simulator stores. The
+inter-boot marker was exactly the one found on Macaw; the second boot logged
+`Recovered interrupted read-only native directory maintenance` and
+`Inclusions fully recovered`. Evidence: `piston-reboot-smoke/` under the same
+validation root. No actual RF or deployed application was used.
+
+A fresh Macaw AArch64 helper cross-build passed target/ABI/loader verification
+at `macaw-cross`, SHA-256
+`46604a77b60cd1736614d55924455428f7b6cee2ea69d0efafe9f3c7b7faadc9`.
+The cross-build preceded the one-line test-only `6ee65af` change; manifest
+comparison confirms implementation bytes unchanged. The Hub bringup doc
+(`e5eb55ef`) describes the new recovery contract. Rebuild the normal Macaw
+firmware retaining the observed journal and native data. Actual repeated
+physical reboot acceptance of this fix remains pending.
