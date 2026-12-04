@@ -171,7 +171,9 @@ defmodule Grizzly.InclusionsTest do
 
     assert_receive {:grizzly, :report, %Report{type: :command, command: command}}, 1_000
 
-    Process.sleep(10)
+    # The report is sent before InclusionServer commits the storage updates.
+    # Synchronize with that server turn instead of guessing its duration.
+    _ = :sys.get_state(Grizzly.InclusionServer)
     assert command.name == :node_add_status
     assert Command.param!(command, :status) == :done
 
@@ -216,7 +218,9 @@ defmodule Grizzly.InclusionsTest do
 
     assert_receive {:grizzly, :report, %Report{type: :command, command: command}}, 1_000
 
-    Process.sleep(10)
+    # The report is sent before InclusionServer commits the storage updates.
+    # Synchronize with that server turn instead of guessing its duration.
+    _ = :sys.get_state(Grizzly.InclusionServer)
     assert command.name == :node_add_status
     assert Command.param!(command, :status) == :done
 
