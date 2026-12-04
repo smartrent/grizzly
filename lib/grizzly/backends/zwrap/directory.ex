@@ -47,7 +47,7 @@ defmodule Grizzly.Backends.Zwrap.Directory do
     end
   end
 
-  defp blocked_transition do
+  defp blocked_transition() do
     Logger.error("Native startup blocked by unresolved management transition journal")
     {:error, :directory_recovery_required}
   end
