@@ -186,10 +186,24 @@ while an S0 nonce exchange or fragmentation grace timer remains live. See the
 callback audit is still open.
 
 Interruption or synchronization failure leaves a `.host-maintenance` journal.
-Startup refuses that journal. Inspect and reconcile it manually; do not delete
-it merely to make startup succeed. This is not an implemented automatic recovery
-workflow. Directory reload is not a general reload of keys, S2 SPAN or other
-native caches. Do not edit unrelated stores under that assumption.
+Only the exact v1 read-only states (`v1 acquiring read` with an optional
+`read-or-rollback` line, including their original newlines) qualify for
+automatic startup recovery. A new helper must acquire exclusive persistence
+and serial ownership, confirm the existing current NVM configuration, reopen
+the existing SQLite directory without create/clear, verify the actual network
+identity/schema and SQLite integrity, and complete initialization before the
+unchanged read marker is removed. Native SQL reads now also use SQLite's
+read-only open flag. The persistent `.host-owner.lock` file is an OS advisory
+lock, not a recovery marker; its existence does not indicate a live helper,
+and it must not be manually unlinked.
+
+Write journals (even `read-or-rollback`), malformed/unknown markers and all
+`.host-transition` journals continue to block startup. Failed validation of
+a read journal also leaves it intact. Inspect and reconcile these cases; do
+not delete markers merely to boot. An active helper with a failed lease is
+not automatically resumed. Directory reload is not a general reload of keys,
+S2 SPAN or other native caches. This is bounded interrupted-read recovery,
+not a general backup/repair or power-loss guarantee.
 
 ## Network inventory and cached inspection
 

@@ -117,9 +117,51 @@ defmodule Grizzly.NativeDirectoryTest do
                &Database.execute(&1, "DELETE FROM nodes", [])
              )
 
+    # Physical read-only open flags, not just a mutable connection PRAGMA.
+    assert {:ok, :ok} =
+             Directory.transaction(directory, :read, fn db ->
+               :ok = Sqlite3.execute(db, "PRAGMA query_only=OFF")
+               assert {:error, _} = Sqlite3.execute(db, "DELETE FROM nodes")
+               :ok
+             end)
+
     File.write!(Directory.journal(path), "v1 committed\n")
     assert {:error, :recovery_required} = Directory.get_node(256, directory)
     assert {:error, :invalid_metadata} = Directory.edit_node(256, %{node_id: 2}, directory)
+  end
+
+  test "only exact interrupted read markers qualify for startup recovery", %{path: path} do
+    journal = Directory.journal(path)
+    assert {:ok, :normal} = Directory.startup_recovery(path)
+
+    for bytes <- ["v1 acquiring read\n", "v1 acquiring read\nread-or-rollback\n"] do
+      File.write!(journal, bytes)
+      assert {:ok, {:read, ^bytes}} = Directory.startup_recovery(path)
+      assert File.read!(journal) == bytes
+    end
+
+    for bytes <- [
+          "",
+          "v1 acquiring write\n",
+          "v1 acquiring write\nread-or-rollback\n",
+          "v1 acquiring read\ncommitted\n",
+          "v1 acquiring read",
+          "v2 acquiring read\n"
+        ] do
+      File.write!(journal, bytes)
+      assert {:error, :directory_recovery_required} = Directory.startup_recovery(path)
+      assert File.read!(journal) == bytes
+    end
+
+    read_marker = "v1 acquiring read\nread-or-rollback\n"
+    File.write!(journal, read_marker)
+    transition = path <> ".host-transition"
+    File.write!(transition, "v1 reset pending\n")
+    on_exit(fn -> File.rm(transition) end)
+    assert {:error, :directory_recovery_required} = Directory.startup_recovery(path)
+
+    assert {:error, :directory_recovery_required} =
+             Directory.complete_startup_recovery(path, {:read, read_marker})
   end
 
   test "caller death cancels SQL owner without automatically resuming", %{

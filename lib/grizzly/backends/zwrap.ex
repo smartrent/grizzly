@@ -184,7 +184,7 @@ defmodule Grizzly.Backends.Zwrap do
             "mailbox_options are no longer supported; the native core owns mailbox policy"
     end
 
-    opts = Keyword.delete(opts, :mailbox_options)
+    opts = Keyword.drop(opts, [:mailbox_options, :recover_read_only])
     opts = Keyword.put_new(opts, :serial_port, options.serial_port)
     opts = initialization_options(options, opts)
     opts = Keyword.put(opts, :application_profile, :grizzly_v1)
@@ -193,9 +193,8 @@ defmodule Grizzly.Backends.Zwrap do
       paths = Module.concat([Zwrap, Controller]).resolve_core_paths(opts)
       path = paths.core_database_path
 
-      with false <-
-             File.exists?(Directory.journal(path)) or File.exists?(transition_journal(path)),
-           {:ok, controller} <- api.start_link(opts),
+      with {:ok, recovery} <- Directory.startup_recovery(path),
+           {:ok, controller} <- api.start_link(recovery_options(opts, recovery)),
            :ok <- api.subscribe(controller),
            {:ok,
             <<5, controller_id::16, max_payload::16, home_id::binary-size(4), _operations::32>>} <-
@@ -203,7 +202,11 @@ defmodule Grizzly.Backends.Zwrap do
            true <-
              (controller_id in 1..232 or controller_id in 256..4000) and max_payload > 0 and
                home_id != <<0::32>>,
-           {:ok, <<role, suc::16>>} <- api.control(controller, :controller_role, []) do
+           {:ok, <<role, suc::16>>} <- api.control(controller, :controller_role, []),
+           :ok <- Directory.complete_startup_recovery(path, recovery) do
+        if recovery != :normal,
+          do: Logger.info("Recovered interrupted read-only native directory maintenance")
+
         Grizzly.Events.broadcast_event(:ready, true)
         epoch = make_ref()
         :persistent_term.put({__MODULE__, :epoch}, epoch)
@@ -230,7 +233,6 @@ defmodule Grizzly.Backends.Zwrap do
            receive_pending: MapSet.new()
          }}
       else
-        true -> {:stop, :directory_recovery_required}
         false -> {:stop, :identity_unavailable}
         error -> {:stop, error}
       end
@@ -238,6 +240,12 @@ defmodule Grizzly.Backends.Zwrap do
       {:stop, :zwrap_dependency_not_available}
     end
   end
+
+  # Recovery intent is derived from the durable journal, not a persistent
+  # runtime option. Do not retain it in the ordinary planned-restart options.
+  defp recovery_options(opts, :normal), do: Keyword.delete(opts, :recover_read_only)
+
+  defp recovery_options(opts, {:read, _}), do: Keyword.put(opts, :recover_read_only, true)
 
   @impl GenServer
   def handle_call(:ready?, _from, state),

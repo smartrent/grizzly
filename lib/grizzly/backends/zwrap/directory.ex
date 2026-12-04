@@ -2,9 +2,9 @@ defmodule Grizzly.Backends.Zwrap.Directory do
   @moduledoc """
   Direct SQLite access, serialized behind an exclusive native maintenance lease.
 
-  Edits never mean RF exclusion. A durable `.host-maintenance` journal prevents
-  automatic helper startup after an interrupted or unsynchronized transaction.
-  Do not remove that journal until the DB and native lifecycle are reconciled.
+  Edits never mean RF exclusion. Interrupted writes and ambiguous maintenance
+  journals prevent automatic startup. A known interrupted read can be recovered
+  by a new helper only after validated, non-destructive persistent initialization.
   """
   use GenServer
 
@@ -17,6 +17,53 @@ defmodule Grizzly.Backends.Zwrap.Directory do
   end
 
   def journal(path), do: path <> ".host-maintenance"
+
+  # Accept only the exact read-only journal states emitted by v1. A write,
+  # truncated/unknown journal or transition must never enable automatic recovery.
+  @read_journals ["v1 acquiring read\n", "v1 acquiring read\nread-or-rollback\n"]
+
+  @doc false
+  def startup_recovery(path) do
+    case File.lstat(path <> ".host-transition") do
+      {:error, :enoent} -> read_journal(journal(path))
+      _ -> {:error, :directory_recovery_required}
+    end
+  end
+
+  defp read_journal(path) do
+    case File.lstat(path) do
+      {:error, :enoent} ->
+        {:ok, :normal}
+
+      {:ok, %{type: :regular, size: size}} when size <= 64 ->
+        case File.read(path) do
+          {:ok, bytes} when bytes in @read_journals -> {:ok, {:read, bytes}}
+          _ -> {:error, :directory_recovery_required}
+        end
+
+      _ ->
+        {:error, :directory_recovery_required}
+    end
+  end
+
+  @doc false
+  def complete_startup_recovery(path, :normal) do
+    case startup_recovery(path) do
+      {:ok, :normal} -> :ok
+      _ -> {:error, :directory_recovery_required}
+    end
+  end
+
+  def complete_startup_recovery(path, {:read, bytes}) when bytes in @read_journals do
+    # The caller has initialized a new exclusive persistence owner in strict
+    # recovery mode and verified its identity. Never release a changed marker.
+    with {:ok, {:read, ^bytes}} <- startup_recovery(path),
+         :ok <- File.rm(journal(path)) do
+      :ok
+    else
+      _ -> {:error, :directory_recovery_required}
+    end
+  end
 
   @doc false
   def pause(server \\ __MODULE__), do: GenServer.call(server, :pause)
@@ -259,7 +306,11 @@ defmodule Grizzly.Backends.Zwrap.Directory do
   defp sql_window(state, controller, token, mode, fun, journal_io) do
     result =
       if File.exists?(state.path) do
-        with {:ok, db} <- Sqlite3.open(state.path) do
+        # SQLite's open flags enforce read-only access even if a callback
+        # attempts to change query_only. Neither mode may create a missing DB.
+        sqlite_mode = if mode == :read, do: :readonly, else: :readwrite
+
+        with {:ok, db} <- Sqlite3.open(state.path, mode: sqlite_mode) do
           try do
             transact(db, mode, fun)
           after

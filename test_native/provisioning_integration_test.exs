@@ -2,6 +2,7 @@ defmodule Grizzly.NativeProvisioningIntegrationTest do
   use ExUnit.Case, async: false
 
   alias Grizzly.Backends.Zwrap, as: Backend
+  alias Grizzly.Backends.Zwrap.Directory
   alias Grizzly.Report
   alias Grizzly.ZWave.Command
   alias Grizzly.ZWave.DSK
@@ -95,6 +96,110 @@ defmodule Grizzly.NativeProvisioningIntegrationTest do
 
     controller = start_runtime(opts)
     %{controller: controller, opts: opts}
+  end
+
+  test "interrupted read leases recover on restart without resetting native stores", %{
+    controller: c,
+    opts: opts
+  } do
+    path = Backend.directory_options()[:path]
+    journal = Directory.journal(path)
+    identity = Map.drop(Backend.identity(), [:epoch])
+    key_fingerprint = :crypto.hash(:sha256, :erlang.term_to_binary(Grizzly.network_keys()))
+    dsk = DSK.new(<<99::128>>)
+
+    assert {:ok, %Report{type: :ack_response}} =
+             Grizzly.Network.set_node_provisioning(dsk, smart_start_inclusion_setting: :ignored)
+
+    wrapped = Keyword.put(opts[:zwrap_options], :serial_port, opts[:serial_port])
+    assert {:error, :persistence_busy} = Zwrap.start(wrapped)
+
+    assert :ok =
+             Zwrap.apply_node_interview(c, %{
+               node_id: 310,
+               mode: 2,
+               endpoints: [%{endpoint_id: 0, endpoint_info: <<16, 1, 0x25>>}]
+             })
+
+    # Death of a real SQL reader freezes the old helper. Do not resume its
+    # unknown lease. Stop the old supervisor, then recover with a new owner.
+    parent = self()
+
+    caller =
+      spawn(fn ->
+        Directory.transaction(Directory, :read, fn _db ->
+          send(parent, :reading)
+          Process.sleep(:infinity)
+        end)
+      end)
+
+    assert_receive :reading, 2_000
+    Process.exit(caller, :kill)
+    assert File.read!(journal) == "v1 acquiring read\n"
+    unsubscribe_runtime()
+    Supervisor.stop(Grizzly.Supervisor)
+    replacement = start_runtime(opts)
+    assert replacement != c
+    refute File.exists?(journal)
+    assert Map.drop(Backend.identity(), [:epoch]) == identity
+    assert {:ok, %{mode: _}} = Directory.get_node(310)
+
+    # Also recover the exact marker observed on the Macaw: the SQL connection
+    # closed, but shutdown interrupted the lease release/marker removal.
+    unsubscribe_runtime()
+    Supervisor.stop(Grizzly.Supervisor)
+    File.write!(journal, "v1 acquiring read\nread-or-rollback\n")
+    assert start_runtime(opts) != replacement
+    refute File.exists?(journal)
+    assert Map.drop(Backend.identity(), [:epoch]) == identity
+    assert {:ok, %{mode: _}} = Directory.get_node(310)
+    assert {:ok, [2, 7, 256, 310, 4000]} = Grizzly.Network.get_all_node_ids()
+    assert {:ok, %Report{command: provision}} = Grizzly.Network.get_node_provisioning(dsk)
+    assert Command.param!(provision, :dsk) == dsk
+
+    assert :crypto.hash(:sha256, :erlang.term_to_binary(Grizzly.network_keys())) ==
+             key_fingerprint
+  end
+
+  test "read recovery refuses mismatched persisted identity without clearing the database", %{
+    opts: opts
+  } do
+    alias Exqlite.Sqlite3
+
+    path = Backend.directory_options()[:path]
+    journal = Directory.journal(path)
+    unsubscribe_runtime()
+    Supervisor.stop(Grizzly.Supervisor)
+    marker = "v1 acquiring read\nread-or-rollback\n"
+    File.write!(journal, marker)
+    original = File.read!(path)
+    # Use the same strict startup option as the backend and assert that the
+    # helper cannot recreate or clear data to manufacture success.
+    wrapped =
+      Keyword.merge(opts[:zwrap_options],
+        serial_port: opts[:serial_port],
+        recover_read_only: true
+      )
+
+    for sql <- ["UPDATE network SET nodeid=1", "UPDATE network SET version_minor=99"] do
+      File.write!(path, original)
+      {:ok, db} = Sqlite3.open(path, mode: :readwrite)
+      :ok = Sqlite3.execute(db, sql)
+      :ok = Sqlite3.close(db)
+      assert_recovery_refused(wrapped, path, journal, marker)
+    end
+
+    File.write!(path, "invalid database")
+    assert_recovery_refused(wrapped, path, journal, marker)
+    File.rm!(path)
+    assert {:error, _} = Zwrap.start(wrapped)
+    refute File.exists?(path)
+    File.write!(path, original)
+
+    config = Zwrap.Controller.resolve_core_paths(wrapped).core_conf_path
+    File.rm!(config)
+    assert_recovery_refused(wrapped, path, journal, marker)
+    refute File.exists?(config)
   end
 
   test "classic/LR provisioning identity and opaque TLVs survive get, iteration and restart",
@@ -317,6 +422,17 @@ defmodule Grizzly.NativeProvisioningIntegrationTest do
     assert metadata[:smart_start_inclusion_setting] == :ignored
     assert metadata[:name_information] == "cached node"
     assert {:unknown, vendor} in metadata
+  end
+
+  defp assert_recovery_refused(opts, path, journal, marker) do
+    before = File.read!(path)
+    assert {:error, _} = Zwrap.start(opts)
+    assert File.read!(path) == before
+    assert File.read!(journal) == marker
+  end
+
+  defp unsubscribe_runtime() do
+    for key <- Registry.keys(Grizzly.Events, self()), do: Registry.unregister(Grizzly.Events, key)
   end
 
   defp start_runtime(opts) do
