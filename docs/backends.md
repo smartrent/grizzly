@@ -79,10 +79,14 @@ facts and readiness faults, not a durable history. The core owns management IDs
 and retirement. Cancel intent is not a terminal outcome: stop waits for the
 actual callback and native retirement, or remains busy/recovery-required.
 
-A `.host-transition` marker means an explicit destructive management operation
-or shutdown may be unresolved. Startup and automatic recovery fail closed.
-Reconcile the NCP identity/membership, native and application stores and helper
-exit before any manual marker handling. Do not remove it solely to boot.
+A `.host-transition` marker means a management operation or shutdown may be
+unresolved. Directory admission is serialized against journaled management;
+marker creation/removal syncs the parent directory. A definite non-submission
+retires its marker, as does genuine terminal completion and retirement. The
+exact pending inclusion marker has a bounded startup reconciliation path
+below. Other unresolved transitions fail closed until reconciled. Do not
+remove markers solely to boot. See `../PARITY_RECOVERY_PLAN.md` for the mandatory
+broader recovery and usable hub-boot acceptance contract.
 
 ## Native reset admission
 
@@ -197,13 +201,18 @@ read-only open flag. The persistent `.host-owner.lock` file is an OS advisory
 lock, not a recovery marker; its existence does not indicate a live helper,
 and it must not be manually unlinked.
 
-Write journals (even `read-or-rollback`), malformed/unknown markers and all
-`.host-transition` journals continue to block startup. Failed validation of
-a read journal also leaves it intact. Inspect and reconcile these cases; do
-not delete markers merely to boot. An active helper with a failed lease is
-not automatically resumed. Directory reload is not a general reload of keys,
-S2 SPAN or other native caches. This is bounded interrupted-read recovery,
-not a general backup/repair or power-loss guarantee.
+An exact `v1 inclusion pending\n` marker, alone or with an exact read marker,
+can be retired on startup only when the strict existing-persistence checks
+also establish matching complete live classic/LR membership and settled
+nonvirtual RD records with root endpoints. This reconciles the current
+network, not the old inclusion outcome. No inclusion is replayed. Write
+journals (even `read-or-rollback`), malformed/unknown markers, other
+transitions and mismatches continue to block startup. Failed validation
+leaves recovery evidence intact. An active helper with a failed lease is not
+automatically resumed. Directory reload is not a general reload of keys,
+S2 SPAN or other native caches. Full interrupted-operation reconciliation,
+power-loss durability, backup/restore and degraded hub boot remain mandatory
+work, not guarantees of this bounded repair.
 
 ## Network inventory and cached inspection
 

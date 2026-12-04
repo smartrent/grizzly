@@ -14,7 +14,11 @@ rejects queries, SAPI and other actions that would bypass the held lease.
 
 Release validates the token and existing database identity/schema. Committed
 RD edits require cache reload before polling resumes. Failure stays held and
-journaled; owner death does not automatically resume. Recovery remains manual.
+journaled; owner death does not automatically resume. Startup recovery of
+exact interrupted-read markers and settled inclusion with matching membership
+is bounded; all other states require the recovery work in
+`../PARITY_RECOVERY_PLAN.md`. Management and directory worker reservations
+are mutually exclusive, and creation/retirement syncs the parent directory.
 
 An empty application TX queue alone is not quiescence. A report wait, security
 exchange, delayed fragment or callback retaining a directory pointer can still
