@@ -99,6 +99,7 @@ defmodule Grizzly.Backends.ZwrapTest do
       node_id: 310,
       result: :error,
       status: :not_responding,
+      interview_complete?: false,
       age: 7,
       capability: 0,
       security: 0,
@@ -125,9 +126,26 @@ defmodule Grizzly.Backends.ZwrapTest do
     assert Command.param!(report, :command_classes)[:secure_supported] == [:version]
     assert Grizzly.Storage.get_node_info(310) == nil
 
+    # A completed cached interview remains usable even if current RF health
+    # says not responding. It is not an incomplete or unknown description.
+    task = Task.async(fn -> Grizzly.Node.get_info(310, max_age: :infinity) end)
+    assert_receive {:native_call, :get_node_info, [310, 15]}
+    API.emit(c, :node_info_report, %{fields | interview_complete?: true})
+    assert {:ok, %Report{command: report}} = Task.await(task)
+    assert Command.param!(report, :status) == :not_responding
+    assert Command.param!(report, :interview_complete?)
+    assert Grizzly.Storage.get_node_info(310) == nil
+
     task = Task.async(fn -> Grizzly.Node.get_info(310, max_age: 4) end)
     assert_receive {:native_call, :get_node_info, [310, 4]}
-    API.emit(c, :node_info_report, %{fields | status: :ok, result: :success})
+
+    API.emit(c, :node_info_report, %{
+      fields
+      | status: :ok,
+        result: :success,
+        interview_complete?: true
+    })
+
     assert {:ok, %Report{command: report}} = Task.await(task)
     assert Command.param!(report, :status) == :ok
     stored = Grizzly.Storage.get_node_info(310)

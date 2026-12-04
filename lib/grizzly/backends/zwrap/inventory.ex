@@ -193,6 +193,7 @@ defmodule Grizzly.Backends.Zwrap.Inventory do
   defp info_params(%{
          node_id: node,
          result: result,
+         interview_complete?: complete?,
          status: status,
          age: age,
          capability: capability,
@@ -206,7 +207,9 @@ defmodule Grizzly.Backends.Zwrap.Inventory do
        when (node in 1..232 or node in 256..4000) and
               ((result == :success and status == :ok) or
                  (result == :error and status in [:unknown, :not_responding])) and
-              age in 0..15 and capability in 0..255 and security in 0..255 and keys in 0..255 and
+              is_boolean(complete?) and (status != :unknown or not complete?) and age in 0..15 and
+              capability in 0..255 and
+              security in 0..255 and keys in 0..255 and
               basic in 0..255 and generic in 0..255 and specific in 0..255 and
               is_binary(classes) and byte_size(classes) <= 246 do
     generic_class = DeviceClasses.decode_generic(generic)
@@ -215,6 +218,7 @@ defmodule Grizzly.Backends.Zwrap.Inventory do
      [
        node_id: node,
        status: status,
+       interview_complete?: complete?,
        age: age,
        listening?: Bitwise.band(capability, 0x80) != 0,
        basic_device_class: DeviceClasses.decode_basic(basic),

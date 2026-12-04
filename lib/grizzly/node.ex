@@ -31,8 +31,9 @@ defmodule Grizzly.Node do
 
   The response to this command is the `NodeInfoCachedReport` command.
   With Zwrap, `:unknown` means the native directory has no information; it
-  does not prove that the NCP has no such member. Partial or unknown native
-  results do not replace previously completed application storage.
+  does not prove that the NCP has no such member. Native `:interview_complete?` distinguishes a completed cached interview
+  from partial data, independently of radio health. Partial or unknown results
+  do not replace completed application storage.
   """
   @spec get_info(ZWave.node_id() | VirtualDevices.id(), [info_opt() | opt()]) ::
           Grizzly.send_command_response()
@@ -71,7 +72,7 @@ defmodule Grizzly.Node do
       if Grizzly.Backend.zwrap?() do
         # Unknown/partial native cache data must not replace a prior completed
         # interview. The native RD remains the interview owner.
-        if Command.param!(cmd, :status) == :ok do
+        if Command.param!(cmd, :status) == :ok and Command.param!(cmd, :interview_complete?) do
           Grizzly.Storage.put_node_info(Command.param!(cmd, :node_id), cmd,
             overwrite_command_classes: true
           )

@@ -258,10 +258,14 @@ Node information uses the existing native NM cached/refresh operation. Ages
 `:force_update`, `1..14`, and `:infinity` map to native values 0, 1–14 and 15.
 Local node ID 0 (or `:gateway`) selects the real controller. The report retains
 native status, logarithmic age, protocol capability/security bytes, granted-key
-mask and raw CC bytes alongside the decoded Grizzly fields. A partial or
-unknown cache entry is not evidence of nonmembership and does not overwrite
-completed Grizzly storage. The native operation, not the host, owns interview
-scheduling. Cached reads may query NCP protocol information but do not initiate
+mask and raw CC bytes alongside the decoded Grizzly fields. The native
+`:interview_complete?` fact distinguishes a full cached description from a
+partial interview, independently of health; a completed but failing node can
+still be described without treating it as responding. Only `:ok` with a
+completed interview updates application storage. A partial or unknown cache
+entry is not evidence of nonmembership. The native operation, not the host,
+owns interview scheduling. Incomplete non-inclusion interviews can retry at
+an actual wake even if a previous attempt obtained a partial NIF. Cached reads may query NCP protocol information but do not initiate
 a new device interview. Forced refresh can be deferred, busy or incomplete.
 
 Endpoint counts and capabilities are cached SQL observations, not promises of

@@ -63,9 +63,7 @@ defmodule Grizzly.VirtualDevices do
       {:ok, device_entry} ->
         handler = opts[:inclusion_handler] || VirtualDevicesRegistry.get_handler()
 
-        if handler != nil do
-          Reports.send_node_add_status(device_entry, handler)
-        end
+        notify_registration(device_entry, handler)
 
         {:ok, device_entry.id}
 
@@ -91,6 +89,19 @@ defmodule Grizzly.VirtualDevices do
   """
   @spec get_device(id()) :: device_entry() | nil
   defdelegate get_device(device_id), to: VirtualDevicesRegistry, as: :get
+
+  defp notify_registration(_entry, nil), do: :ok
+
+  defp notify_registration(entry, handler) do
+    Reports.send_node_add_status(entry, handler)
+  catch
+    kind, reason ->
+      # The caller has not received successful registration. In the native
+      # profile, let its normal retry succeed rather than leave an orphaned
+      # registry entry if the application handler is not yet running.
+      if Grizzly.Backend.zwrap?(), do: VirtualDevicesRegistry.unregister(entry.id)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
 
   defp register(device_id, device_impl, device_opts) do
     device_class = device_impl.device_spec(device_opts)

@@ -316,6 +316,7 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
 
     assert {:ok, %Report{command: incomplete}} = Grizzly.Node.get_info(2, max_age: :infinity)
     assert Command.param!(incomplete, :status) == :not_responding
+    refute Command.param!(incomplete, :interview_complete?)
     refute File.exists?(read_marker)
     refute File.exists?(transition)
 
@@ -325,6 +326,14 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     Supervisor.stop(Grizzly.Supervisor)
     File.write!(read_marker, "v1 acquiring read\nread-or-rollback\n")
     File.write!(transition, "v1 inclusion pending\n")
+    # A failed reinterview may have obtained a partial NIF but not completed
+    # secure CC discovery. The next wake must retry even with nonblank data.
+    {:ok, db} = Sqlite3.open(path, mode: :readwrite)
+
+    :ok =
+      Sqlite3.execute(db, "UPDATE endpoints SET info=X'100125' WHERE nodeid=2 AND endpointid=0")
+
+    :ok = Sqlite3.close(db)
     {:ok, supervisor} = Grizzly.Supervisor.start_link(opts)
     Process.unlink(supervisor)
     Grizzly.subscribe(:native_event)
@@ -341,13 +350,34 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     wake_device(context)
 
     assert_receive {:grizzly, :native_event,
-                    %{event: :rd_probe_event, fields: %{node_id: 2, event: :node_probed}}},
+                    %{
+                      event: :rd_probe_event,
+                      fields: %{node_id: 2, event: :node_probed, helper_pid: ^controller}
+                    }},
                    15_000
 
     await_idle(controller)
     assert {:ok, %Report{command: complete}} = Grizzly.Node.get_info(2, max_age: :infinity)
     assert Command.param!(complete, :status) == :ok
+    assert Command.param!(complete, :interview_complete?)
     assert {:ok, %{id: 2, wake_up_interval: 600, dsk: ^dsk, state: :done}} = Directory.get_node(2)
+
+    # A previously interviewed but currently failing member must still be
+    # identifiable to application recovery. Construct that settled state
+    # offline; no fabricated RF success or change to the health verdict.
+    post(context, "/api/network/online", ~s({"index":0,"online":false}))
+    for key <- Registry.keys(Grizzly.Events, self()), do: Registry.unregister(Grizzly.Events, key)
+    Supervisor.stop(Grizzly.Supervisor)
+    {:ok, db} = Sqlite3.open(path, mode: :readwrite)
+    :ok = Sqlite3.execute(db, "UPDATE nodes SET state=15, mode=mode|512 WHERE nodeid=2")
+    :ok = Sqlite3.close(db)
+    {:ok, supervisor} = Grizzly.Supervisor.start_link(opts)
+    Process.unlink(supervisor)
+    await_idle(Backend.controller())
+    assert {:ok, %Report{command: offline}} = Grizzly.Node.get_info(2, max_age: :infinity)
+    assert Command.param!(offline, :status) == :not_responding
+    assert Command.param!(offline, :interview_complete?)
+    assert Command.param!(offline, :command_classes) == Command.param!(complete, :command_classes)
   end
 
   @tag controller_id: 1, foreign_removal_fixture: true
