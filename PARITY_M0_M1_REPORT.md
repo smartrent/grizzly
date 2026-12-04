@@ -630,3 +630,33 @@ Revisions: core `992a21c642385d1e948721592227e9285419b9fe`, Zwrap
 firmware, preserve both existing journals and data, and verify actual
 reconciliation and Piston/device readiness. Physical R0 acceptance remains
 pending; comprehensive recovery R1–R5 is a deployment blocker.
+
+### Physical strict-recovery rejection: console diagnostics
+
+The user clarified that IEx is sufficient for every operator recovery path;
+no dedicated recovery UI is required (`cb927a5`). On the next physical boot,
+startup passed the legacy journal gate but failed with the generic native
+`:initialization_verification_failed`. This is not yet evidence of a specific
+failed check or permission to weaken the membership guard.
+
+Core `92f3e5f` retains the first nonsecret strict-recovery issue, distinguishing
+config, database, inventory, role, incomplete/deleted node and membership
+rejections. Zwrap `e9b4286` returns it via the reliable initialization response
+as `{:recovery_verification_failed, %{reason: ..., node_id: ..., expected: ...,
+actual: ...}}`. Existing non-recovery error reasons are unchanged. Grizzly
+`d5ab11f` provides `Grizzly.Backends.Zwrap.Recovery.status("/data/zwrap-lab")`,
+which reports the last startup response and bounded file/marker metadata even
+after backend startup failure. It never opens raw stores or the radio and
+is not yet the independent audit/repair facade. No recovery eligibility rule
+was intentionally relaxed. An actual on-device rejection reason is required
+before the next reconciliation repair.
+
+Focused evidence `/tmp/zwrap-recovery-diagnostics.aViAYw`: 90 native Grizzly,
+64 wrapper and 38 Rust tests, strict serial/init-settings C checks, Clippy,
+Credo (test alias follow-up) and Macaw dev AArch64 helper verification pass.
+The actual-helper mismatch tests assert the specific reason for missing,
+incomplete/deleted and missing-root rows, mismatched identity and truncated
+configuration; failed ordinary startup retains a console-readable reason.
+The successful marker-pair reconciliation still passes. This is a diagnostic
+slice, not new complete parity/recovery acceptance. The observed physical
+failure remains open pending the additional evidence.
