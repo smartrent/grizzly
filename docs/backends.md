@@ -268,6 +268,13 @@ owns interview scheduling. Incomplete non-inclusion interviews can retry at
 an actual wake even if a previous attempt obtained a partial NIF. Cached reads may query NCP protocol information but do not initiate
 a new device interview. Forced refresh can be deferred, busy or incomplete.
 
+Native inclusion reports preserve the actual granted-key and KEX metadata
+when present in the completed report trailer; key names are decoded from the
+reported mask rather than the requested list. This does not change security
+negotiation, grants, or transmit schemes. The cached node-info report can
+also support reconciling existing application descriptor metadata. The
+inclusion event's legacy 35-byte CC copy limit remains a separate open item.
+
 Endpoint counts and capabilities are cached SQL observations, not promises of
 current live topology. Counts exclude root endpoint 0 and distinguish aggregates.
 Capability reports retain raw `:endpoint_info`, `:aggregated_members` (a list

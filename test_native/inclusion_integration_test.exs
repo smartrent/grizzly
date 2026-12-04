@@ -447,6 +447,36 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     assert {:ok, [1, 2]} = Grizzly.Network.get_all_node_ids()
   end
 
+  @tag controller_id: 1
+  test "explicit S2 inclusion publishes and stores the granted keys from the actual helper",
+       context do
+    post(context, "/api/network/add", ~s({"type":"s2_switch_binary"}))
+    post(context, "/api/network/learn", ~s({"index":0,"mode":"inclusion"}))
+    assert :ok = Grizzly.Inclusions.add_node()
+
+    assert_receive {:grizzly, :report, %Report{command: %{name: :node_add_keys_report}}},
+                   15_000
+
+    assert :ok = Grizzly.Inclusions.grant_keys([:s2_unauthenticated])
+
+    assert_receive {:grizzly, :report, %Report{command: %{name: :node_add_dsk_report}}},
+                   15_000
+
+    assert :ok = Grizzly.Inclusions.set_input_dsk()
+
+    assert_receive {:grizzly, :report, %Report{command: %{name: :node_add_status} = command}},
+                   30_000
+
+    assert Command.param!(command, :status) == :done
+    assert Command.param!(command, :granted_keys) == [:s2_unauthenticated]
+    assert Command.param!(command, :kex_fail_type) == :none
+    _ = :sys.get_state(Grizzly.InclusionServer)
+    assert %{granted_keys: [:s2_unauthenticated]} = Grizzly.Storage.get_node_inclusion_info(2)
+    await_idle(context.controller)
+    assert {:ok, %Report{command: cached}} = Grizzly.Node.get_info(2, max_age: :infinity)
+    assert Command.param!(cached, :granted_keys_mask) == 1
+  end
+
   @tag controller_id: 7
   test "autonomous LR completion stays observable without inventing a host request", context do
     dsk =
@@ -470,7 +500,13 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     assert_receive {:grizzly, :native_event,
                     %{
                       event: :inclusion_status,
-                      fields: %{status: :done, node_id: 310, command_class_bytes: classes}
+                      fields: %{
+                        status: :done,
+                        node_id: 310,
+                        command_class_bytes: classes,
+                        granted_keys_mask: 2,
+                        kex_fail_code: 0
+                      }
                     }},
                    35_000
 
@@ -559,7 +595,10 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     post(context, "/api/network/learn", ~s({"index":0,"mode":"smartstart"}))
 
     assert_receive {:grizzly, :native_event,
-                    %{event: :inclusion_status, fields: %{status: :done, node_id: 2}}},
+                    %{
+                      event: :inclusion_status,
+                      fields: %{status: :done, node_id: 2, granted_keys_mask: 4, kex_fail_code: 0}
+                    }},
                    35_000
 
     # The completed inclusion report is sufficient for these device queries;

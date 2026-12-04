@@ -662,13 +662,18 @@ defmodule Grizzly.Backends.ZwrapTest do
       basic_device_class: 4,
       generic_device_class: 16,
       specific_device_class: 1,
-      command_class_bytes: [0x25]
+      command_class_bytes: [0x25],
+      granted_keys_mask: 132,
+      kex_fail_code: 0
     })
 
     assert_receive {:grizzly, :report, %Report{command: %{name: :node_add_status} = cmd}}
     assert Command.param!(cmd, :node_id) == 2
+    assert Command.param!(cmd, :granted_keys) == [:s0, :s2_access_control]
+    assert Command.param!(cmd, :kex_fail_type) == :none
     :sys.get_state(Grizzly.InclusionServer)
     assert Grizzly.inclusion_status() == :idle
+    assert %{granted_keys: [:s0, :s2_access_control]} = Grizzly.Storage.get_node_inclusion_info(2)
   end
 
   test "terminal inclusion events use byte lists and malformed events retain ownership", %{

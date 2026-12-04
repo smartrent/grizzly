@@ -429,15 +429,17 @@ defmodule Grizzly.Backends.Zwrap.Management do
       {:error, :invalid_provisioning_metadata}
   end
 
-  defp inclusion_info(%{
-         node_id: node,
-         properties1: properties,
-         properties2: options,
-         basic_device_class: basic,
-         generic_device_class: generic,
-         specific_device_class: specific,
-         command_class_bytes: classes
-       })
+  defp inclusion_info(
+         %{
+           node_id: node,
+           properties1: properties,
+           properties2: options,
+           basic_device_class: basic,
+           generic_device_class: generic,
+           specific_device_class: specific,
+           command_class_bytes: classes
+         } = fields
+       )
        when (node == 0 or node in 1..232 or node in 256..4000) and
               properties in 0..255 and options in 0..255 and basic in 0..255 and
               generic in 0..255 and specific in 0..255 and is_list(classes) do
@@ -452,13 +454,32 @@ defmodule Grizzly.Backends.Zwrap.Management do
          specific_device_class: DeviceClasses.decode_specific(generic_class, specific),
          command_classes:
            CommandClasses.command_class_list_from_binary(:erlang.list_to_binary(classes))
-       }}
+       }
+       |> Map.merge(inclusion_security(fields))}
     else
       {:error, :invalid_inclusion_event}
     end
   end
 
   defp inclusion_info(_), do: {:error, :invalid_inclusion_event}
+
+  # Report the actual granted keys, not the requested/approved keys. Missing
+  # trailers must not masquerade as an explicitly unsecured inclusion.
+  defp inclusion_security(%{granted_keys_mask: mask, kex_fail_code: code})
+       when (mask in 0..7 or mask in 128..135) and code in 0..255 do
+    fields = %{
+      granted_keys: Security.byte_to_keys(mask),
+      granted_keys_mask: mask,
+      kex_fail_code: code
+    }
+
+    if code in [0, 1, 2, 3, 5, 6, 7, 8, 9, 10],
+      do: Map.put(fields, :kex_fail_type, Security.failed_type_from_byte(code)),
+      else: fields
+  end
+
+  defp inclusion_security(_), do: %{}
+
   defp valid_classes?([], _remaining), do: true
 
   defp valid_classes?([byte | rest], remaining) when byte in 0..255 and remaining > 0,
