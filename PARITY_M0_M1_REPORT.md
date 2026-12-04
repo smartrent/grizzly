@@ -433,3 +433,41 @@ comparison confirms implementation bytes unchanged. The Hub bringup doc
 (`e5eb55ef`) describes the new recovery contract. Rebuild the normal Macaw
 firmware retaining the observed journal and native data. Actual repeated
 physical reboot acceptance of this fix remains pending.
+
+### Physical reboot follow-up and exclusion diagnostics
+
+The user subsequently confirmed that the hub reboots successfully. This
+confirms the reported startup regression is repaired on that hub, not general
+power-loss recovery. A physical exclusion attempt was accepted by Piston at
+12:26:05, and reported failed about 3.25 seconds later after the device was
+placed in exclusion mode. No raw NCP callback evidence was available yet.
+The UI wording "Exclusion canceled" does not establish cancellation intent.
+
+At the user's request, development firmware now automatically compiles a
+narrow exclusion metadata trace, independent of broad native diagnostics.
+Core `f41cdac` records removal modes, serial ACKs, callback IDs/status/length,
+decoder rejection, decoded node IDs and NM outcome mapping/retirement.
+Zwrap `2ed0d65` forwards complete prefixed lines at info level without enabling
+raw log storage. Hub `63f50427` derives the trace choice from the native Macaw
+config and publishes it before dependency compilation (which ordinarily uses
+`:prod` even in a dev build). No exclusion behavior or ABI changed. Logs are
+best-effort and contain no NIF contents, application payloads, DSKs or keys.
+
+Focused evidence: `/tmp/zwrap-exclusion-trace.Dx4VkO`. The final trace-enabled
+actual-helper logging test, 64 trace-disabled wrapper tests, four trace-enabled
+fake-NCP exclusion cases (cancel, local, classic empty NIF and LR empty NIF),
+strict ASan/UBSan serial tests, Clippy and both Macaw profile preflights passed.
+Both Macaw AArch64 helper variants passed offline ABI/ELF/loader verification,
+and inspection confirmed that the production binary contains no trace prefix.
+The initial mistyped simulator test name and incompatible extra manifest atom
+were retained in the earlier logs; the final build retains the existing
+manifest format. Working-tree and committed source manifests are retained.
+This is focused logging validation, not a new complete parity matrix or full
+firmware/physical acceptance.
+
+Rebuild in `MIX_ENV=dev` with the ordinary Macaw workflow. The next physical
+attempt should supply `RingLogger.grep(~r/\[Zwrap exclusion\]/)` and
+`Grizzly.Backends.Zwrap.management_status()`. In particular distinguish an
+NCP failure from a rejected removal-progress callback or `DONE` mapped to
+failure because no local node ID was recorded. The hardware exclusion cause
+remains open pending those observations.
