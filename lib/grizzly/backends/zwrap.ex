@@ -13,6 +13,7 @@ defmodule Grizzly.Backends.Zwrap do
   alias Grizzly.Backends.Zwrap.Deadline
   alias Grizzly.Backends.Zwrap.Directory
   alias Grizzly.Backends.Zwrap.Inventory
+  alias Grizzly.Backends.Zwrap.Journal
   alias Grizzly.Backends.Zwrap.Management
   alias Grizzly.Backends.Zwrap.Receiver
   alias Grizzly.Backends.Zwrap.Statistics
@@ -184,7 +185,7 @@ defmodule Grizzly.Backends.Zwrap do
             "mailbox_options are no longer supported; the native core owns mailbox policy"
     end
 
-    opts = Keyword.drop(opts, [:mailbox_options, :recover_read_only])
+    opts = Keyword.drop(opts, [:mailbox_options, :recover_read_only, :recover_inclusion])
     opts = Keyword.put_new(opts, :serial_port, options.serial_port)
     opts = initialization_options(options, opts)
     opts = Keyword.put(opts, :application_profile, :grizzly_v1)
@@ -204,8 +205,16 @@ defmodule Grizzly.Backends.Zwrap do
                home_id != <<0::32>>,
            {:ok, <<role, suc::16>>} <- api.control(controller, :controller_role, []),
            :ok <- Directory.complete_startup_recovery(path, recovery) do
-        if recovery != :normal,
-          do: Logger.info("Recovered interrupted read-only native directory maintenance")
+        case recovery do
+          {:read, _} ->
+            Logger.info("Recovered interrupted read-only native directory maintenance")
+
+          {:inclusion, _} ->
+            Logger.info("Reconciled pending inclusion against existing controller membership")
+
+          :normal ->
+            :ok
+        end
 
         Grizzly.Events.broadcast_event(:ready, true)
         epoch = make_ref()
@@ -246,6 +255,8 @@ defmodule Grizzly.Backends.Zwrap do
   defp recovery_options(opts, :normal), do: Keyword.delete(opts, :recover_read_only)
 
   defp recovery_options(opts, {:read, _}), do: Keyword.put(opts, :recover_read_only, true)
+
+  defp recovery_options(opts, {:inclusion, _}), do: Keyword.put(opts, :recover_inclusion, true)
 
   @impl GenServer
   def handle_call(:ready?, _from, state),
@@ -626,7 +637,7 @@ defmodule Grizzly.Backends.Zwrap do
   end
 
   defp shutdown_at_boundary(state) do
-    with :ok <- Directory.pause(), :ok <- create_transition_journal(state, :shutdown) do
+    with :ok <- create_transition_journal(state, :shutdown) do
       case state.api.shutdown(state.controller) do
         :ok ->
           finish_shutdown(%{state | controller: nil}, :ok)
@@ -643,7 +654,7 @@ defmodule Grizzly.Backends.Zwrap do
   end
 
   defp finish_shutdown(state, result) do
-    case File.rm(transition_journal(state.path)) do
+    case Journal.remove(transition_journal(state.path)) do
       :ok when result == :ok ->
         Grizzly.Events.broadcast_event(:ready, false)
         {:reply, :ok, invalidate_epoch(state)}
@@ -674,37 +685,39 @@ defmodule Grizzly.Backends.Zwrap do
             MapSet.size(state.receive_pending) != 0) do
       {:error, :busy}
     else
-      with :ok <- if(key == :reset, do: Directory.pause(), else: :ok) do
-        create_transition_journal(state, key)
-      end
+      create_transition_journal(state, key)
     end
   end
 
   def prepare_management(_state, _key), do: :ok
 
   defp create_transition_journal(state, key) do
-    case File.open(transition_journal(state.path), [:exclusive, :write, :binary]) do
-      {:ok, io} ->
-        try do
-          with :ok <- IO.binwrite(io, "v1 #{key} pending\n"), do: :file.sync(io)
-        after
-          File.close(io)
-        end
+    # Directory owns admission, including workers which have not created their
+    # marker yet. A filename check alone races with that reservation.
+    with :ok <- Directory.pause() do
+      path = transition_journal(state.path)
 
-      {:error, :eexist} ->
-        {:error, :recovery_required}
+      case Journal.create(path, "v1 #{key} pending\n") do
+        :ok ->
+          Logger.info("Native management transition recorded: #{key}")
+          :ok
 
-      error ->
-        if key == :reset, do: Directory.resume()
-        error
+        {:error, :eexist} ->
+          {:error, :recovery_required}
+
+        error ->
+          if Journal.absent?(path), do: Directory.resume()
+          error
+      end
     end
   end
 
   @doc false
   def management_rejected(state, key) when key in @journaled do
-    result = File.rm(transition_journal(state.path))
-    if key == :reset and result == :ok, do: Directory.resume()
-    result
+    with :ok <- Journal.remove(transition_journal(state.path)) do
+      Logger.info("Native management transition rejected before submission: #{key}")
+      Directory.resume()
+    end
   end
 
   def management_rejected(_state, _key), do: :ok
@@ -739,9 +752,10 @@ defmodule Grizzly.Backends.Zwrap do
   @doc false
   def management_retired(state, key) when key in @journaled do
     if is_nil(state.fault) do
-      case File.rm(transition_journal(state.path)) do
+      case Journal.remove(transition_journal(state.path)) do
         :ok ->
-          if key == :reset, do: Directory.resume()
+          Logger.info("Native management transition retired: #{key}")
+          :ok = Directory.resume()
           state
 
         _ ->

@@ -9,7 +9,10 @@ defmodule Grizzly.Backends.Zwrap.Directory do
   use GenServer
 
   alias Exqlite.Sqlite3
+  alias Grizzly.Backends.Zwrap.Journal
   alias Grizzly.Directory.Database
+
+  require Logger
 
   def start_link(opts) do
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
@@ -18,16 +21,35 @@ defmodule Grizzly.Backends.Zwrap.Directory do
 
   def journal(path), do: path <> ".host-maintenance"
 
-  # Accept only the exact read-only journal states emitted by v1. A write,
-  # truncated/unknown journal or transition must never enable automatic recovery.
+  # Exact legacy markers only. An inclusion marker additionally requires the
+  # helper's strict, pre-initialization settled-membership reconciliation.
   @read_journals ["v1 acquiring read\n", "v1 acquiring read\nread-or-rollback\n"]
+  @inclusion_journal "v1 inclusion pending\n"
 
   @doc false
   def startup_recovery(path) do
-    case File.lstat(path <> ".host-transition") do
-      {:error, :enoent} -> read_journal(journal(path))
-      _ -> {:error, :directory_recovery_required}
+    transition = path <> ".host-transition"
+
+    case File.lstat(transition) do
+      {:error, :enoent} ->
+        read_journal(journal(path))
+
+      {:ok, %{type: :regular, size: size}} when size == byte_size(@inclusion_journal) ->
+        with {:ok, @inclusion_journal} <- File.read(transition),
+             {:ok, read} <- read_journal(journal(path)) do
+          {:ok, {:inclusion, read}}
+        else
+          _ -> blocked_transition()
+        end
+
+      _ ->
+        blocked_transition()
     end
+  end
+
+  defp blocked_transition do
+    Logger.error("Native startup blocked by unresolved management transition journal")
+    {:error, :directory_recovery_required}
   end
 
   defp read_journal(path) do
@@ -58,12 +80,31 @@ defmodule Grizzly.Backends.Zwrap.Directory do
     # The caller has initialized a new exclusive persistence owner in strict
     # recovery mode and verified its identity. Never release a changed marker.
     with {:ok, {:read, ^bytes}} <- startup_recovery(path),
-         :ok <- File.rm(journal(path)) do
+         :ok <- Journal.remove(journal(path)) do
       :ok
     else
       _ -> {:error, :directory_recovery_required}
     end
   end
+
+  def complete_startup_recovery(path, {:inclusion, read} = recovery) do
+    # The strict native initialization has reconciled actual membership, not
+    # reconstructed the old terminal result. Retire the read marker first so
+    # an interruption leaves another verifiable inclusion recovery.
+    with {:ok, ^recovery} <- startup_recovery(path),
+         :ok <- retire_read(path, read),
+         {:ok, {:inclusion, :normal}} <- startup_recovery(path),
+         :ok <- Journal.remove(path <> ".host-transition") do
+      :ok
+    else
+      _ -> {:error, :directory_recovery_required}
+    end
+  end
+
+  defp retire_read(_path, :normal), do: :ok
+
+  defp retire_read(path, {:read, bytes}) when bytes in @read_journals,
+    do: Journal.remove(journal(path))
 
   @doc false
   def pause(server \\ __MODULE__), do: GenServer.call(server, :pause)
@@ -167,8 +208,13 @@ defmodule Grizzly.Backends.Zwrap.Directory do
   end
 
   @impl GenServer
-  def handle_call(:pause, _from, %{active: nil} = state),
-    do: {:reply, :ok, %{state | paused: true}}
+  def handle_call(:pause, _from, %{active: nil, paused: false} = state) do
+    if Journal.absent?(journal(state.path)) do
+      {:reply, :ok, %{state | paused: true}}
+    else
+      {:reply, {:error, :recovery_required}, state}
+    end
+  end
 
   def handle_call(:pause, _from, state), do: {:reply, {:error, :busy}, state}
   def handle_call(:resume, _from, state), do: {:reply, :ok, %{state | paused: false}}
@@ -184,10 +230,10 @@ defmodule Grizzly.Backends.Zwrap.Directory do
 
   def handle_call({:transaction, mode, fun, expected}, from, %{active: nil} = state) do
     cond do
-      File.exists?(journal(state.path)) ->
+      not Journal.absent?(journal(state.path)) ->
         {:reply, {:error, :recovery_required}, state}
 
-      File.exists?(state.path <> ".host-transition") ->
+      not Journal.absent?(state.path <> ".host-transition") ->
         {:reply, {:error, :busy}, state}
 
       true ->
@@ -212,7 +258,8 @@ defmodule Grizzly.Backends.Zwrap.Directory do
           from: from,
           worker_monitor: worker_monitor,
           owner_monitor: owner_monitor,
-          timer: timer
+          timer: timer,
+          cancelled: false
         }
 
         {:noreply, %{state | active: active}}
@@ -222,33 +269,47 @@ defmodule Grizzly.Backends.Zwrap.Directory do
   def handle_call({:transaction, _, _, _}, _from, state), do: {:reply, {:error, :busy}, state}
 
   @impl GenServer
-  def handle_info({:transaction_result, ref, result}, %{active: %{ref: ref} = active} = state) do
+  def handle_info(
+        {:transaction_result, ref, result},
+        %{active: %{ref: ref, cancelled: false} = active} = state
+      ) do
     GenServer.reply(active.from, result)
     {:noreply, finish(state)}
   end
 
-  def handle_info({:transaction_timeout, ref}, %{active: %{ref: ref} = active} = state) do
-    Process.exit(active.pid, :kill)
-    GenServer.reply(active.from, {:error, :maintenance_timeout})
+  def handle_info({:transaction_timeout, ref}, %{active: %{ref: ref}} = state),
+    do: {:noreply, cancel_worker(state, :maintenance_timeout)}
+
+  def handle_info(
+        {:DOWN, monitor, :process, _pid, _reason},
+        %{active: %{worker_monitor: monitor} = active} = state
+      ) do
+    unless active.cancelled, do: GenServer.reply(active.from, {:error, :maintenance_owner_down})
     {:noreply, finish(state)}
   end
 
-  def handle_info({:DOWN, monitor, :process, _pid, _reason}, %{active: active} = state)
-      when not is_nil(active) do
-    if monitor in [active.owner_monitor, active.worker_monitor] do
-      Process.exit(active.pid, :kill)
-      GenServer.reply(active.from, {:error, :maintenance_owner_down})
-      {:noreply, finish(state)}
-    else
-      {:noreply, state}
-    end
-  end
+  def handle_info(
+        {:DOWN, monitor, :process, _pid, _reason},
+        %{active: %{owner_monitor: monitor}} = state
+      ),
+      do: {:noreply, cancel_worker(state, :maintenance_owner_down)}
 
   def handle_info(_, state), do: {:noreply, state}
 
   @impl GenServer
   def terminate(_, %{active: nil}), do: :ok
   def terminate(_, %{active: active}), do: Process.exit(active.pid, :kill)
+
+  # A cancellation signal is not definitive worker retirement. In particular,
+  # don't admit a management transition while that worker could still create
+  # its maintenance marker or request a lease.
+  defp cancel_worker(%{active: %{cancelled: true}} = state, _reason), do: state
+
+  defp cancel_worker(%{active: active} = state, reason) do
+    Process.exit(active.pid, :kill)
+    GenServer.reply(active.from, {:error, reason})
+    put_in(state.active.cancelled, true)
+  end
 
   defp finish(%{active: active} = state) do
     Process.cancel_timer(active.timer)
@@ -278,18 +339,14 @@ defmodule Grizzly.Backends.Zwrap.Directory do
   defp run_with_journal(state, controller, mode, fun) do
     path = journal(state.path)
 
-    with {:ok, io} <- File.open(path, [:write, :exclusive, :binary]) do
+    with {:ok, io} <- Journal.open(path, "v1 acquiring #{mode}\n") do
       try do
-        :ok = IO.binwrite(io, "v1 acquiring #{mode}\n")
-        :ok = :file.sync(io)
-
         case state.api.maintenance_acquire(controller) do
           {:ok, token} ->
             sql_window(state, controller, token, mode, fun, io)
 
-          {:error, :busy} = error ->
-            File.rm(path)
-            error
+          {:error, reason} = error when reason in [:busy, :maintenance_active] ->
+            with :ok <- Journal.remove(path), do: error
 
           error ->
             error
@@ -327,8 +384,7 @@ defmodule Grizzly.Backends.Zwrap.Directory do
 
     case state.api.maintenance_release(controller, token, committed?) do
       :ok ->
-        File.rm!(journal(state.path))
-        result
+        with :ok <- Journal.remove(journal(state.path)), do: result
 
       error ->
         {:error, {:synchronization_failed, error}}

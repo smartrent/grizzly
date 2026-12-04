@@ -493,9 +493,16 @@ defmodule Grizzly.Backends.Zwrap.Management do
         accepted
 
       {:error, reason} = error
-      when reason in [:busy, :unsupported_operation, :request_failed, :invalid_arguments] ->
-        Backend.management_rejected(state, key)
-        error
+      when reason in [
+             :busy,
+             :maintenance_active,
+             :unsupported_operation,
+             :request_failed,
+             :invalid_arguments
+           ] ->
+        # The wrapper returns maintenance_active before forwarding the command.
+        # This is a definite non-submission, not an unknown controller outcome.
+        with :ok <- Backend.management_rejected(state, key), do: error
 
       error ->
         error

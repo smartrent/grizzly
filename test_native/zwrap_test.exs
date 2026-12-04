@@ -2,6 +2,7 @@ defmodule Grizzly.Backends.ZwrapTest do
   use ExUnit.Case, async: false
 
   alias Grizzly.Backends.Zwrap, as: Backend
+  alias Grizzly.Backends.Zwrap.Directory
   alias Grizzly.Backends.Zwrap.Management
   alias Grizzly.Connections.AsyncConnection
   alias Grizzly.Connections.SyncConnection
@@ -237,6 +238,58 @@ defmodule Grizzly.Backends.ZwrapTest do
     })
 
     assert {:ok, %Report{command: %{name: :node_list_report}}} = Task.await(task)
+  end
+
+  test "inclusion cannot overtake a directory worker before its journal exists", %{controller: c} do
+    parent = self()
+    state = :sys.get_state(Backend)
+    original = :sys.get_state(Directory).controller
+
+    # Hold the reader before it creates its journal. Merely checking the
+    # filenames in Backend.submit does not serialize this window.
+    :sys.replace_state(Directory, fn directory ->
+      %{
+        directory
+        | controller: fn ->
+            send(parent, {:resolving_directory_owner, self()})
+
+            receive do
+              :continue -> c
+            end
+          end
+      }
+    end)
+
+    reader = Task.async(fn -> Directory.get_node(2) end)
+    assert_receive {:resolving_directory_owner, worker}
+    refute File.exists?(Directory.journal(state.path))
+    API.result(c, {:error, :maintenance_active})
+
+    assert {:error, :busy} =
+             Grizzly.send_command(:gateway, :node_add, seq_number: 1, mode: :node_add_any)
+
+    refute_receive {:native_call, :start_unsecure_inclusion, []}
+    refute File.exists?(state.path <> ".host-transition")
+    send(worker, :continue)
+    assert {:error, :busy} = Task.await(reader)
+    :sys.replace_state(Directory, &%{&1 | controller: original})
+    API.result(c, :ok)
+    assert Backend.ready?()
+  end
+
+  test "maintenance rejection is a known non-submission, not a pending inclusion", %{
+    controller: c
+  } do
+    path = :sys.get_state(Backend).path <> ".host-transition"
+    API.result(c, {:error, :maintenance_active})
+
+    assert {:error, :maintenance_active} =
+             Grizzly.send_command(:gateway, :node_add, seq_number: 1, mode: :node_add_any)
+
+    assert_receive {:native_call, :start_unsecure_inclusion, []}
+    refute File.exists?(path)
+    assert Backend.ready?()
+    refute :sys.get_state(Directory).paused
   end
 
   test "SET uses raw command-class bytes and native TX completion", %{controller: c} do

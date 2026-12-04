@@ -1,6 +1,7 @@
 defmodule Grizzly.NativeInclusionIntegrationTest do
   use ExUnit.Case, async: false
 
+  alias Exqlite.Sqlite3
   alias Grizzly.Backends.Zwrap, as: Backend
   alias Grizzly.Backends.Zwrap.Directory
   alias Grizzly.Report
@@ -98,23 +99,22 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     assert_receive {^lab, {:data, {:eol, "Fake Z-Wave lab listening on " <> _}}}, 5_000
     Supervisor.stop(Grizzly.Supervisor)
 
-    {:ok, supervisor} =
-      Grizzly.Supervisor.start_link(
-        Keyword.merge(GrizzlyTest.Utils.default_options_args(),
-          serial_port: "tcp://127.0.0.1:#{serial}",
-          associations_file: Path.join(dir, "associations.etf"),
-          inclusion_handler: self(),
-          manufacturer_id: if(context[:application_fixture], do: 271),
-          product_type: if(context[:application_fixture], do: 1),
-          product_id: if(context[:application_fixture], do: 2),
-          zwrap_options: [
-            data_dir: dir,
-            rf_region: :us_lr,
-            node_probe_autostart_block: context[:mailbox_fixture] || false
-          ]
-        )
+    opts =
+      Keyword.merge(GrizzlyTest.Utils.default_options_args(),
+        serial_port: "tcp://127.0.0.1:#{serial}",
+        associations_file: Path.join(dir, "associations.etf"),
+        inclusion_handler: self(),
+        manufacturer_id: if(context[:application_fixture], do: 271),
+        product_type: if(context[:application_fixture], do: 1),
+        product_id: if(context[:application_fixture], do: 2),
+        zwrap_options: [
+          data_dir: dir,
+          rf_region: :us_lr,
+          node_probe_autostart_block: context[:mailbox_fixture] || false
+        ]
       )
 
+    {:ok, supervisor} = Grizzly.Supervisor.start_link(opts)
     Process.unlink(supervisor)
     Grizzly.subscribe(:native_event)
     assert Backend.identity().controller_id == id
@@ -124,6 +124,7 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
       url: "http://127.0.0.1:#{http}",
       python: python,
       controller: Backend.controller(),
+      opts: opts,
       directory_path: Path.join(dir, "resource_directory.db")
     }
   end
@@ -152,6 +153,78 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     refute_receive {:grizzly, :report, %Report{command: %{name: :node_add_status}}}
     await_idle(context.controller)
     assert {:ok, [1, 2]} = Grizzly.all_node_ids()
+
+    # Completion must have durably retired the transition before the report.
+    # A subsequent interrupted read can then be recovered on the next boot.
+    refute File.exists?(context.directory_path <> ".host-transition")
+    assert {:ok, %{id: 2}} = Directory.get_node(2)
+    identity = Map.drop(Backend.identity(), [:epoch])
+    key_fingerprint = :crypto.hash(:sha256, :erlang.term_to_binary(Grizzly.network_keys()))
+    provision_dsk = DSK.new(<<99::128>>)
+
+    assert {:ok, %Report{type: :ack_response}} =
+             Grizzly.Network.set_node_provisioning(provision_dsk,
+               smart_start_inclusion_setting: :ignored
+             )
+
+    old_controller = context.controller
+    for key <- Registry.keys(Grizzly.Events, self()), do: Registry.unregister(Grizzly.Events, key)
+    Supervisor.stop(Grizzly.Supervisor)
+    read_marker = Directory.journal(context.directory_path)
+    transition = context.directory_path <> ".host-transition"
+    File.write!(read_marker, "v1 acquiring read\nread-or-rollback\n")
+    File.write!(transition, "v1 inclusion pending\n")
+
+    # The exact pair from Macaw may be reconciled only by the strict helper.
+    # Refuse missing or incomplete local records before normal initialization.
+    original = File.read!(context.directory_path)
+
+    wrapped =
+      Keyword.merge(context.opts[:zwrap_options],
+        serial_port: context.opts[:serial_port],
+        recover_inclusion: true
+      )
+
+    for sql <- [
+          "DELETE FROM nodes WHERE nodeid=2",
+          "UPDATE nodes SET state=0 WHERE nodeid=2",
+          "UPDATE nodes SET mode=mode|256 WHERE nodeid=2",
+          "DELETE FROM endpoints WHERE nodeid=2 AND endpointid=0",
+          "UPDATE network SET nodeid=7"
+        ] do
+      File.write!(context.directory_path, original)
+      {:ok, db} = Sqlite3.open(context.directory_path, mode: :readwrite)
+      :ok = Sqlite3.execute(db, sql)
+      :ok = Sqlite3.close(db)
+      changed = File.read!(context.directory_path)
+      assert {:error, _} = Zwrap.start(wrapped)
+      assert File.read!(context.directory_path) == changed
+      assert File.read!(read_marker) == "v1 acquiring read\nread-or-rollback\n"
+      assert File.read!(transition) == "v1 inclusion pending\n"
+    end
+
+    File.write!(context.directory_path, original)
+    {:ok, supervisor} = Grizzly.Supervisor.start_link(context.opts)
+    Process.unlink(supervisor)
+    Grizzly.subscribe(:native_event)
+    controller = Backend.controller()
+    assert controller != old_controller
+    await_idle(controller)
+    assert Backend.ready?()
+    assert Map.drop(Backend.identity(), [:epoch]) == identity
+
+    assert :crypto.hash(:sha256, :erlang.term_to_binary(Grizzly.network_keys())) ==
+             key_fingerprint
+
+    assert {:ok, %Report{command: provision}} =
+             Grizzly.Network.get_node_provisioning(provision_dsk)
+
+    assert Command.param!(provision, :dsk) == provision_dsk
+    refute File.exists?(Directory.journal(context.directory_path))
+    refute File.exists?(context.directory_path <> ".host-transition")
+    assert {:ok, [1, 2]} = Grizzly.Network.get_all_node_ids()
+    assert {:ok, %{id: 2}} = Directory.get_node(2)
+    context = %{context | controller: controller}
 
     post(context, "/api/network/learn", ~s({"index":0,"mode":"exclusion"}))
     assert :ok = Grizzly.Inclusions.remove_node()

@@ -3,6 +3,7 @@ defmodule Grizzly.NativeDirectoryTest do
 
   alias Exqlite.Sqlite3
   alias Grizzly.Backends.Zwrap.Directory
+  alias Grizzly.Backends.Zwrap.Journal
   alias Grizzly.Directory.Database
 
   defmodule Lease do
@@ -71,6 +72,25 @@ defmodule Grizzly.NativeDirectoryTest do
                :read,
                &Database.select_all(&1, "SELECT * FROM endpoints WHERE nodeid=256")
              )
+  end
+
+  test "durable markers are exclusive and uncertain maintenance blocks transitions", %{
+    directory: directory,
+    path: path
+  } do
+    marker = Directory.journal(path)
+    bytes = "v1 acquiring read\n"
+    assert :ok = Journal.create(marker, bytes)
+    assert {:error, :eexist} = Journal.create(marker, "v1 acquiring write\n")
+    assert File.read!(marker) == bytes
+    assert {:error, :recovery_required} = Directory.pause(directory)
+    assert :ok = Journal.remove(marker)
+    assert Journal.absent?(marker)
+    assert {:error, :enoent} = Journal.remove(marker)
+    assert :ok = Directory.pause(directory)
+    assert {:error, :busy} = Directory.get_node(256, directory)
+    assert :ok = Directory.resume(directory)
+    assert {:ok, %{id: 256}} = Directory.get_node(256, directory)
   end
 
   test "asynchronous snapshots cannot select another helper", %{directory: directory, path: path} do
@@ -162,6 +182,14 @@ defmodule Grizzly.NativeDirectoryTest do
 
     assert {:error, :directory_recovery_required} =
              Directory.complete_startup_recovery(path, {:read, read_marker})
+
+    File.write!(transition, "v1 inclusion pending\n")
+    assert {:ok, {:inclusion, {:read, ^read_marker}}} = Directory.startup_recovery(path)
+    File.rm!(journal)
+    assert {:ok, {:inclusion, :normal}} = Directory.startup_recovery(path)
+    File.write!(journal, "v1 acquiring write\ncommitted\n")
+    assert {:error, :directory_recovery_required} = Directory.startup_recovery(path)
+    assert File.read!(transition) == "v1 inclusion pending\n"
   end
 
   test "caller death cancels SQL owner without automatically resuming", %{
@@ -187,6 +215,22 @@ defmodule Grizzly.NativeDirectoryTest do
     assert_receive {:DOWN, ^monitor, :process, ^worker, _}
     assert File.exists?(Directory.journal(path))
     refute_receive {:released, _, _}
+    # The Directory process must observe definitive worker death before it
+    # releases its reservation, independent of this test's own monitor.
+    assert :ok = await_retirement(directory)
+    assert {:error, :recovery_required} = Directory.pause(directory)
     assert {:error, :recovery_required} = Directory.get_node(256, directory)
+  end
+
+  defp await_retirement(directory, remaining \\ 100)
+  defp await_retirement(_directory, 0), do: flunk("directory worker did not retire")
+
+  defp await_retirement(directory, remaining) do
+    if :sys.get_state(directory).active == nil do
+      :ok
+    else
+      Process.sleep(10)
+      await_retirement(directory, remaining - 1)
+    end
   end
 end
