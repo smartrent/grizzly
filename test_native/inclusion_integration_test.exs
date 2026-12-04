@@ -2,6 +2,7 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
   use ExUnit.Case, async: false
 
   alias Grizzly.Backends.Zwrap, as: Backend
+  alias Grizzly.Backends.Zwrap.Directory
   alias Grizzly.Report
   alias Grizzly.ZWave.Command
   alias Grizzly.ZWave.DSK
@@ -28,6 +29,29 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
         lab.BASE_FIXTURE['nodes'] = [{'node_id': 2, 'type': 'switch_binary',
             'online': False, 'included': True, 'capability': 64,
             'command_classes': [32, 37, 132, 114]}]
+    if sys.argv.pop(1) == 'true':
+        import threading, time
+        from fake_ncp import FUNC_ID_ZW_REMOVE_NODE_FROM_NETWORK, REMOVE_NODE_ANY, REMOVE_NODE_MODE_MASK
+        class ForeignExclusionNcp(lab.FakeNcp):
+            foreign_removal = True
+
+            def _remove_node_from_network(self, data):
+                if not (self.foreign_removal and len(data) == 2 and data[1]
+                        and data[0] & REMOVE_NODE_MODE_MASK == REMOVE_NODE_ANY):
+                    return super()._remove_node_from_network(data)
+                self.foreign_removal = False
+                # Replay only the callback metadata observed on Macaw. The
+                # 21-byte NIF is synthetic; no local device is being removed.
+                def complete():
+                    assert self.node_id_16bit
+                    nif = bytes([4, 16, 1] + [37] * 18)
+                    for status, body in [(1, b''), (2, b''), (3, nif), (6, nif)]:
+                        self.send_request(FUNC_ID_ZW_REMOVE_NODE_FROM_NETWORK,
+                            bytes([data[1], status]) + self._encode_node_id(0)
+                            + bytes([len(body)]) + body)
+                        time.sleep(0.05)
+                threading.Timer(0.05, complete).start()
+        lab.FakeNcp = ForeignExclusionNcp
     lab.main()
     """
 
@@ -41,6 +65,7 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
            Path.join(core, "scripts"),
            to_string(id),
            to_string(context[:mailbox_fixture] || false),
+           to_string(context[:foreign_removal_fixture] || false),
            "--http-port",
            to_string(http),
            "--serial-port",
@@ -94,7 +119,13 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     Grizzly.subscribe(:native_event)
     assert Backend.identity().controller_id == id
     await_idle(Backend.controller())
-    %{url: "http://127.0.0.1:#{http}", python: python, controller: Backend.controller()}
+
+    %{
+      url: "http://127.0.0.1:#{http}",
+      python: python,
+      controller: Backend.controller(),
+      directory_path: Path.join(dir, "resource_directory.db")
+    }
   end
 
   @tag controller_id: 1
@@ -132,6 +163,73 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     assert Command.param!(removed, :node_id) == 2
     await_idle(context.controller)
     assert {:ok, [1]} = Grizzly.all_node_ids()
+  end
+
+  @tag controller_id: 1, foreign_removal_fixture: true
+  test "foreign exclusion reports done with node zero and leaves local membership intact",
+       context do
+    post(context, "/api/network/add", ~s({"type":"switch_binary"}))
+    post(context, "/api/network/learn", ~s({"index":0,"mode":"inclusion"}))
+    assert :ok = Grizzly.Inclusions.add_node(mode: :node_add_any)
+
+    assert_receive {:grizzly, :report, %Report{command: %{name: :node_add_status} = added}},
+                   30_000
+
+    assert Command.param!(added, :status) == :done
+    _ = :sys.get_state(Grizzly.InclusionServer)
+    await_idle(context.controller)
+    assert {:ok, [1, 2]} = Grizzly.all_node_ids()
+    assert {:ok, %{id: 2}} = Directory.get_node(2)
+    identity = Backend.identity()
+
+    assert :ok = Grizzly.Inclusions.remove_node()
+
+    assert_receive {:grizzly, :native_event,
+                    %{
+                      event: :node_remove_status,
+                      fields: %{
+                        result: :success,
+                        node_id: 0,
+                        status_code: 6,
+                        cancelled: false,
+                        operation_id: operation
+                      }
+                    }},
+                   5_000
+
+    assert_receive {:grizzly, :report, %Report{command: %{name: :node_remove_status} = removed}},
+                   5_000
+
+    assert Command.param!(removed, :status) == :done
+    assert Command.param!(removed, :node_id) == 0
+    assert Command.param!(removed, :operation_id) == operation
+    refute Command.param!(removed, :cancelled?)
+    _ = :sys.get_state(Grizzly.InclusionServer)
+    assert Grizzly.inclusion_status() == :idle
+
+    assert %{active: nil, last: %{operation_id: ^operation, outcome: :done}, fault: nil} =
+             Backend.management_status()
+
+    await_idle(context.controller)
+    assert Backend.identity() == identity
+    assert {:ok, [1, 2]} = Grizzly.Network.get_all_node_ids()
+    assert {:ok, %{id: 2}} = Directory.get_node(2)
+    refute File.exists?(context.directory_path <> ".host-transition")
+    refute_receive {:grizzly, :report, %Report{command: %{name: :node_remove_status}}}
+
+    # A subsequent real stop without removal progress still reports cancelled.
+    assert :ok = Grizzly.Inclusions.remove_node()
+    assert :ok = Grizzly.Inclusions.remove_node_stop()
+
+    assert_receive {:grizzly, :report, %Report{command: %{name: :node_remove_status} = stopped}},
+                   5_000
+
+    assert Command.param!(stopped, :status) == :failed
+    assert Command.param!(stopped, :cancelled?)
+    assert Command.param!(stopped, :operation_id) > operation
+    _ = :sys.get_state(Grizzly.InclusionServer)
+    await_idle(context.controller)
+    assert {:ok, [1, 2]} = Grizzly.Network.get_all_node_ids()
   end
 
   @tag controller_id: 7
