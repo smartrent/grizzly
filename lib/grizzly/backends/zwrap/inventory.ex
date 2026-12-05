@@ -194,6 +194,7 @@ defmodule Grizzly.Backends.Zwrap.Inventory do
          node_id: node,
          result: result,
          interview_complete?: complete?,
+         security_failed?: failed?,
          status: status,
          age: age,
          capability: capability,
@@ -207,7 +208,8 @@ defmodule Grizzly.Backends.Zwrap.Inventory do
        when (node in 1..232 or node in 256..4000) and
               ((result == :success and status == :ok) or
                  (result == :error and status in [:unknown, :not_responding])) and
-              is_boolean(complete?) and (status != :unknown or not complete?) and age in 0..15 and
+              is_boolean(complete?) and is_boolean(failed?) and (not failed? or not complete?) and
+              (status != :unknown or (not complete? and not failed?)) and age in 0..15 and
               capability in 0..255 and
               security in 0..255 and keys in 0..255 and
               basic in 0..255 and generic in 0..255 and specific in 0..255 and
@@ -219,6 +221,7 @@ defmodule Grizzly.Backends.Zwrap.Inventory do
        node_id: node,
        status: status,
        interview_complete?: complete?,
+       security_failed?: failed?,
        age: age,
        listening?: Bitwise.band(capability, 0x80) != 0,
        basic_device_class: DeviceClasses.decode_basic(basic),

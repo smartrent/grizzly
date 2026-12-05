@@ -55,9 +55,14 @@ are atomic SQLite transactions. No original terminal outcome is inferred.
 A successful match/repair permits retirement of the unchanged markers and
 normal startup. A failed match is still a recovery-required state, not
 repaired by this slice. Reboots during marker retirement must be safe to retry. Do not
-qualify this as recovery of interrupted security exchange, a changed Home ID,
-missing keys, incomplete interviews, arbitrary DB writes or all management
-phases. Remove inherited automatic factory-reset-on-invalid-identity behavior;
+qualify this as general recovery of interrupted security exchange, a changed
+Home ID, missing keys, incomplete interviews, arbitrary DB writes or all
+management phases. A settled native `KNOWN_BAD` member can now be represented
+through Piston's existing failed-inclusion service without normal application
+capabilities or fresh RF interview; this unblocks the other actual services
+but is not re-inclusion or membership removal. Controller rejection of
+exclusion/failed-node removal still needs a supported explicit recovery path.
+Remove inherited automatic factory-reset-on-invalid-identity behavior;
 failed identity/bitmap reads cannot justify empty-network cleanup.
 
 ## IEx recovery contract (to implement)

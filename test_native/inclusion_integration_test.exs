@@ -378,6 +378,33 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     assert Command.param!(offline, :status) == :not_responding
     assert Command.param!(offline, :interview_complete?)
     assert Command.param!(offline, :command_classes) == Command.param!(complete, :command_classes)
+
+    # Construct the exact observed failed security state with a blank root.
+    # A real reboot must report it independently of ordinary incomplete probes.
+    Supervisor.stop(Grizzly.Supervisor)
+    {:ok, db} = Sqlite3.open(path, mode: :readwrite)
+
+    :ok =
+      Sqlite3.execute(
+        db,
+        "UPDATE nodes SET state=14, probe_flags=1, properties_flags=properties_flags|2, security_flags=2, mode=3 WHERE nodeid=2; UPDATE endpoints SET info=X'',state=0 WHERE nodeid=2 AND endpointid=0"
+      )
+
+    :ok = Sqlite3.close(db)
+    {:ok, supervisor} = Grizzly.Supervisor.start_link(opts)
+    Process.unlink(supervisor)
+    await_idle(Backend.controller())
+    assert {:ok, %Report{command: failed}} = Grizzly.Node.get_info(2, max_age: :infinity)
+    assert Command.param!(failed, :security_failed?)
+    refute Command.param!(failed, :interview_complete?)
+    assert Command.param!(failed, :granted_keys_mask) == 0
+    # Even explicit cache refresh must not turn a failed security exchange
+    # into an ordinary reinterview (or start a new RF operation).
+    assert {:ok, %Report{command: refreshed}} = Grizzly.Node.get_info(2, force_update: true)
+    assert Command.param!(refreshed, :security_failed?)
+    refute Command.param!(refreshed, :interview_complete?)
+    assert {:ok, [2, 7]} = Grizzly.Network.get_all_node_ids()
+    assert {:error, _} = Grizzly.send_command(2, :manufacturer_specific_get, [], timeout: 2_000)
   end
 
   @tag controller_id: 1, foreign_removal_fixture: true

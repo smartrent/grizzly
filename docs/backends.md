@@ -261,9 +261,13 @@ native status, logarithmic age, protocol capability/security bytes, granted-key
 mask and raw CC bytes alongside the decoded Grizzly fields. The native
 `:interview_complete?` fact distinguishes a full cached description from a
 partial interview, independently of health; a completed but failing node can
-still be described without treating it as responding. Only `:ok` with a
-completed interview updates application storage. A partial or unknown cache
-entry is not evidence of nonmembership. The native operation, not the host,
+still be described without treating it as responding. `:security_failed?`
+reports the persisted known-bad security flag separately; such a member is
+not a usable completed interview, even if older RD data exists. Ordinary RF
+application sends and reinterview are refused for known-bad members. This
+neither removes membership nor authorizes a failed-node removal. Only `:ok`
+with a completed interview updates application storage. A partial or unknown
+cache entry is not evidence of nonmembership. The native operation, not the host,
 owns interview scheduling. Incomplete non-inclusion interviews can retry at
 an actual wake even if a previous attempt obtained a partial NIF. Cached reads may query NCP protocol information but do not initiate
 a new device interview. Forced refresh can be deferred, busy or incomplete.

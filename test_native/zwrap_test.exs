@@ -100,6 +100,7 @@ defmodule Grizzly.Backends.ZwrapTest do
       result: :error,
       status: :not_responding,
       interview_complete?: false,
+      security_failed?: false,
       age: 7,
       capability: 0,
       security: 0,
