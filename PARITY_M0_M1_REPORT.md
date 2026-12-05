@@ -885,3 +885,84 @@ with existing data, verify node 8's Piston key names and `network_key`
 are now accurate, then check actual model recognition. Independently audit
 model-specific configuration against authoritative product information if
 Supervision failures remain; never override the device's failure result.
+
+### Failed-security member blocking recovery and rejected removal
+
+Macaw subsequently confirmed node 8's granted-key metadata repaired on
+hardware (`[:s0, :s2_access_control]`, descriptor `:s2_access_control`). A
+later boot had no journals, Grizzly ready, actual inventory
+`[1, 6, 8, 9, {:virtual, 1}, {:virtual, 2}]`, and all except node 9 ready in
+Piston. Node 9's native report had `:not_responding`, incomplete interview,
+empty CCs and mask zero. Directory observation established `:flirs`,
+`:probe_fail`, `:probe_started`, just-added flag retained, **known_bad true**,
+no granted keys. This is native evidence of failed security, not an ordinary
+interview backlog or authorization to treat the node as unsecured. User
+identified it as the lock and requested removal of nodes 8 and 9. Three
+normal exclusions showed READY followed by the 60s confirmed stop path,
+without NODE_FOUND/removal progress. Targeted Piston failed-node removal of
+9 returned `{:error, :failed}` and actual membership still included 9.
+The underlying controller rejection code was not captured on that firmware.
+No force removal or persistence deletion was performed/recommended.
+
+Core `aa88e80` exposes persisted known-bad evidence independently of cached
+interview completion. A known-bad member is never described as having a
+usable complete interview. Ordinary application submissions, queued
+pre-dispatch work and contextual sends are denied/retired for that member;
+normal reboot/reinterview/forced node-info refresh does not replay its failed
+security operation. Transport-owned work retains its existing retirement
+semantics. Normal management exclusion and controller-confirmed failed-node
+removal remain available, not bypassed. Dev exclusion tracing now includes
+failed-remove admission raw result and terminal raw status (terminal can be
+mapped from immediate rejection); no security material. Wrapper `099b9b1`
+propagates `security_failed?`, Grizzly `67cadf9` checks it independently of
+interview status. Hub `70e59498` adds an exact overlay stage that restores
+Piston's existing failed-inclusion service for such members (real service,
+empty capabilities, explicit `:security_failed`, stale app grant metadata
+invalidated, actual membership/security unchanged). Piston's existing Hub
+new-device cleanup also erased the InclusionHandler's newly written terminal
+status; the overlay preserves that status across cleanup, and does not
+populate normal capabilities for a failed inclusion. Controller re-evaluates
+aggregate readiness after genuine inclusion/recovery and confirmed removal
+of members, so removal of the last unresolved member need not require reboot.
+This allows other actual services to operate while retaining an explicit
+unusable failed member, not claiming the lock has recovered or been removed.
+
+Focused evidence `/tmp/zwrap-failed-security.pcTIsQ`:
+
+- Actual-helper regression extends the observed sleeping/root-repair fixture
+  with an offline-constructed known-bad FLiRS record (probe-fail, started,
+  retained just-added, no CCs/keys). Cached and forced info both report actual
+  failure; membership preserved and ordinary GET rejected. Strict mailbox
+  regression checks bad-node submission denial and pre-dispatch cancellation
+  of already accepted queued work; strict bounds and serial tests pass.
+  Earlier version used cache accessor that logged missing nodes repeatedly;
+  final guard uses quiet RD observation. No sanitizer findings.
+- Actual host Piston smoke with an offline-constructed known-bad member in a
+  live simulator reproduces permanent pending recovery on the prior overlay
+  (`piston-prior`); final `piston-guard-final` establishes normal Hub and
+  actual virtual-device readiness while preserving the failed member, its
+  explicit failed status and no normal capabilities. Ordinary GET rejected,
+  live membership retained; test also exercises new-device cleanup status
+  preservation using the simulator's report. Normal controller/virtual smoke
+  passes (`piston-guard-normal`). No physical lock operation or factory reset.
+  Seven isolated tests from each of five supported overlay source pairs pass,
+  including aggregate readiness after actual removal events.
+- Final native suite 93, wrapper 64, Rust 38, strict Clippy, strict C mailbox,
+  bounds and serial checks pass. Legacy 1,196 tests + 53 doctests (six
+  excluded) and Credo passed before final additional native-only guard/test
+  refinements. Initial combined gate exceeded wall-time after native suite;
+  legacy completed separately, interrupted overlay/smoke calls rerun.
+- Macaw dev AArch64 helper verified ABI/ELF/loader, failed-remove trace
+  present, SHA-256 `913a80248d987df9291cab51b0220f6eacf7d8b7029796e823aa33e809824f83`.
+  Validated and committed source manifests retained. Focused regressions,
+  not complete firmware assembly or full recovery deployment acceptance.
+
+Validated core `aa88e80227a1e2e7a0b113df9ab19912580bc51a`, wrapper
+`099b9b151d6408f825577002f4b4b1f28e981880`, Grizzly
+`67cadf946a57e86189dbc8eaca80e928d8847a00`, Hub
+`70e59498a7da4b9c80db47393460da7ddf94c827`. Rebuild normally, retain actual
+membership and stores, observe failed-security service and normal Hub/gRPC
+readiness. If an authorized failed-remove attempt is needed for an unavailable
+node, collect the new trace and actual membership. Controller rejection still
+requires physical/network reconciliation; independent IEx recovery audit and
+comprehensive R1–R5 remain open.
