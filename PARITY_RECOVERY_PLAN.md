@@ -65,10 +65,32 @@ exclusion/failed-node removal still needs a supported explicit recovery path.
 Remove inherited automatic factory-reset-on-invalid-identity behavior;
 failed identity/bitmap reads cannot justify empty-network cleanup.
 
+## R1 first increment: offline persistence audit
+
+`Grizzly.Backends.Zwrap.Recovery.audit(data_dir)` now works independently of
+running Grizzly/Zwrap applications. Require ordinary backend and Directory
+supervision stopped or failed (do not forcibly stop active operations just to
+inspect). A separate helper uses the same canonical OS owner lock, then checks
+existing configuration format, read-only SQLite quick-check/schema/stored
+identity, selected RD record flags, provision-store header and recognized host
+journals. No normal init, UART, RF traffic, or store/marker repair. Refuse WAL
+mode and any rollback/WAL/shared-memory sidecar rather than opening a DB that
+may require recovery. Preserve unknown journals without exposing their bytes.
+Work is bounded by file sizes, SQLite VM instruction budget, two-second lock
+wait and twelve-second port deadline. The persistent lock file may be created
+but is never deleted. Selected flags do not assert completed interviews or
+current membership; configuration and nonempty provisioning audit do not prove
+security material intact. Read-only observation is not a coherent backup or
+permission to repair; ownership ends after the snapshot. This deliberately
+leaves actual radio identity/full membership/role, full provisioning and key
+availability validation, application/backup audit and recovery apply/resume
+open. Do not classify R1 or the console recovery requirement as accepted yet.
+
 ## IEx recovery contract (to implement)
 
 Provide a small, documented recovery facade in the assembled native firmware.
-The following are proposed operations, not currently available public APIs:
+The following are the intended end-state operations; currently only passive
+`status/1` and the offline portion of `audit/1` are implemented:
 
 | Operation | Contract |
 |---|---|

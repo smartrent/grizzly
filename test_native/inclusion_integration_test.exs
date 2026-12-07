@@ -160,6 +160,12 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     refute File.exists?(context.directory_path <> ".host-transition")
     assert {:ok, %{id: 2}} = Directory.get_node(2)
     identity = Map.drop(Backend.identity(), [:epoch])
+    data_dir = Path.dirname(context.directory_path)
+    # The facade refuses ordinary live supervision, and the standalone
+    # wrapper also refuses the actual OS owner (even without Grizzly).
+    assert {:error, :persistence_busy} = Recovery.audit(data_dir)
+    assert {:error, :persistence_busy} = Zwrap.PersistenceAudit.audit(data_dir: data_dir)
+    assert Backend.ready?()
     key_fingerprint = :crypto.hash(:sha256, :erlang.term_to_binary(Grizzly.network_keys()))
     provision_dsk = DSK.new(<<99::128>>)
 
@@ -219,10 +225,61 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
                {:error, {:recovery_verification_failed, %{reason: :directory_identity}}}
            } = Recovery.status(Path.dirname(context.directory_path))
 
+    # A standalone read-only helper works even after ordinary startup has
+    # failed, without contacting the controller or clearing the marker pair.
+    files =
+      [context.directory_path, read_marker, transition] ++
+        Enum.map(["zw_conf.conf", "provisioning_list_store.dat"], &Path.join(data_dir, &1))
+
+    fingerprints = Enum.map(files, &:crypto.hash(:sha256, File.read!(&1)))
+
+    assert {:ok,
+            %{
+              scope: :persistence_only,
+              radio: :not_inspected,
+              configuration: :format_verified,
+              provisioning: :header_verified,
+              maintenance: :read_or_rollback,
+              transition: :inclusion_pending,
+              directory: {:ok, %{stored_controller_id: 7, record_node_ids: [1, 2]}}
+            }} = Recovery.audit(data_dir)
+
+    assert Enum.map(files, &:crypto.hash(:sha256, File.read!(&1))) == fingerprints
+    refute Process.whereis(Backend)
+
+    # Inspect a truncated configuration, not regenerate missing key slots.
+    config = Path.join(data_dir, "zw_conf.conf")
+    complete_config = File.read!(config)
+    File.write!(config, binary_part(complete_config, 0, 6))
+    assert {:ok, %{configuration: {:error, :config_truncated}}} = Recovery.audit(data_dir)
+    assert File.stat!(config).size == 6
+    File.write!(config, complete_config)
+
+    # Even a real rollback-mode DB is not opened if transaction evidence
+    # remains. The audit must neither recover nor discard the sidecar.
+    sidecar = context.directory_path <> "-journal"
+    File.write!(sidecar, "unresolved")
+    assert {:ok, %{directory: {:error, :sqlite_recovery_pending}}} = Recovery.audit(data_dir)
+    assert File.read!(sidecar) == "unresolved"
+    File.rm!(sidecar)
+
     File.write!(context.directory_path, original)
     {:ok, db} = Sqlite3.open(context.directory_path, mode: :readwrite)
     :ok = Sqlite3.execute(db, "DELETE FROM endpoints WHERE nodeid=2 AND endpointid=0")
     :ok = Sqlite3.close(db)
+
+    assert {:ok,
+            %{
+              directory:
+                {:ok,
+                 %{
+                   stored_controller_id: 1,
+                   missing_root_node_ids: [2],
+                   stored_home_id: stored_home
+                 }}
+            }} = Recovery.audit(data_dir)
+
+    assert stored_home == identity.home_id
     {:ok, supervisor} = Grizzly.Supervisor.start_link(context.opts)
     Process.unlink(supervisor)
     Grizzly.subscribe(:native_event)
@@ -391,6 +448,20 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
       )
 
     :ok = Sqlite3.close(db)
+
+    assert {:ok,
+            %{
+              directory:
+                {:ok,
+                 %{
+                   record_node_ids: [2, 7],
+                   stored_controller_id: 7,
+                   security_failed_node_ids: [2],
+                   missing_root_node_ids: [],
+                   unsettled_node_ids: []
+                 }}
+            }} = Recovery.audit(Path.dirname(path))
+
     {:ok, supervisor} = Grizzly.Supervisor.start_link(opts)
     Process.unlink(supervisor)
     await_idle(Backend.controller())

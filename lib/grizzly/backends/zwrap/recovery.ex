@@ -1,10 +1,12 @@
 defmodule Grizzly.Backends.Zwrap.Recovery do
   @moduledoc """
-  Console startup diagnostics, available even when the native runtime failed to start.
+  Console recovery diagnostics, available even when the native runtime failed to start.
 
-  This is an observation of the host files and last startup attempt, not an
-  independent live radio audit. It never opens the UART or database, changes a
-  journal or prints security material. The full repair facade is separate work.
+  `status/1` is a passive observation of file metadata and the last startup
+  attempt. `audit/1` takes a separately owned, read-only persistence observation;
+  no UART or normal controller initialization is involved. Neither operation
+  modifies stores/journals or prints security material. The audit does not
+  establish live radio identity, membership or permission to perform a repair.
   """
 
   @doc "Inspect the last native startup attempt and persistence marker metadata."
@@ -21,6 +23,20 @@ defmodule Grizzly.Backends.Zwrap.Recovery do
       configuration: metadata(Path.join(data_dir, "zw_conf.conf")),
       provisioning: metadata(Path.join(data_dir, "provisioning_list_store.dat"))
     }
+  end
+
+  @doc "Inspect offline persistence under the native helper's exclusive ownership lock."
+  @spec audit(Path.t()) :: {:ok, map()} | {:error, atom()}
+  def audit(data_dir) do
+    # A faulted helper can have left a live host Directory worker. Require
+    # ordinary Grizzly supervision to be stopped, not merely an absent UART
+    # owner. The helper's OS lock independently covers startup/exit races.
+    if Process.whereis(Grizzly.Backends.Zwrap) ||
+         Process.whereis(Grizzly.Backends.Zwrap.Directory) do
+      {:error, :persistence_busy}
+    else
+      Zwrap.PersistenceAudit.audit(data_dir: Path.expand(data_dir))
+    end
   end
 
   @doc false

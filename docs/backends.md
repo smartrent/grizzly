@@ -218,6 +218,39 @@ S2 SPAN or other native caches. Full interrupted-operation reconciliation,
 power-loss durability, backup/restore and degraded hub boot remain mandatory
 work, not guarantees of this bounded repair.
 
+### Independent offline persistence audit
+
+```elixir
+alias Grizzly.Backends.Zwrap.Recovery
+Recovery.status("/data/zwrap-lab")
+Recovery.audit("/data/zwrap-lab")
+```
+
+Status is passive; audit requires the ordinary backend and Directory server to
+be stopped or failed. The separate helper takes the same OS owner lock (or
+returns `:persistence_busy`) without opening the UART or running mutable startup.
+It reports exact recognized host journals, the configuration magic/version/length
+check (`:format_verified`), SQLite quick-check/current schema/stored identity and
+cached record IDs, and the provisioning header (`:empty` or `:header_verified`).
+The record lists distinguish deleted, missing-root, unsettled native state
+(nonterminal state), and known-bad security records. A settled `:probe_fail`
+record can still have an incomplete interview. Lists are not live membership.
+The audit never returns key/DSK/blob contents or unrecognized marker bytes.
+
+`{:ok, %{scope: :persistence_only, radio: :not_inspected, ...}}` means that
+the observation completed, not that all files are valid. Inspect individual
+results, including `{:error, reason}` for any missing/damaged/unavailable
+store. WAL mode or any SQLite sidecar is `:sqlite_recovery_pending`: the
+audit will not open/recover it. The helper is bounded by a 12-second port
+deadline plus caller cleanup margin, a 2-second lock wait, file size limits
+(configuration 1 MiB, directory 128 MiB, provisioning 16 MiB), and a SQLite
+work budget. It can create the normal persistent lock file, but no stores or
+journals. No radio identity/role, key correctness, nonempty provisioning
+records, backup or application state is verified yet. This is a point-in-time
+offline inspection, not a coherent backup, lasting ownership reservation,
+or authorization to clear markers. Independent live radio audit,
+plan/apply and console-driven service resumption remain open.
+
 ## Network inventory and cached inspection
 
 The native backend implements the existing public task surface:
