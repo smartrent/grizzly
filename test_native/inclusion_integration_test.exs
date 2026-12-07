@@ -13,7 +13,10 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
   @moduletag timeout: 60_000
 
   setup %{controller_id: id} = context do
-    core = System.get_env("ZWAVE_CORE_ROOT") || Path.expand("../../zipato-zwave-core", __DIR__)
+    core =
+      System.get_env("ZWAVE_CORE_ROOT") || System.get_env("ZWAVE_STACK_ROOT") ||
+        Map.fetch!(Mix.Project.deps_paths(), :zipato_zwave_core)
+
     python = System.find_executable("python3") || raise "Python 3 required"
     http = free_port()
     serial = free_port()

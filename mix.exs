@@ -75,7 +75,7 @@ defmodule Grizzly.MixProject do
 
   defp deps(backend) do
     [
-      # Opt in locally; downstream applications can supply their own :zwrap dependency.
+      # The native profile adds pinned GitHub sources; legacy needs neither.
       {:alarmist, "~> 0.4", only: [:test]},
       {:cerlc, "~> 0.2"},
       {:circuits_uart, "~> 1.0"},
@@ -107,8 +107,16 @@ defmodule Grizzly.MixProject do
   end
 
   defp backend_deps(:zwrap) do
-    path = System.get_env("GRIZZLY_ZWRAP_PATH") || "../zwrap-rust"
-    [{:zwrap, path: Path.expand(path)}]
+    case System.get_env("GRIZZLY_ZWRAP_PATH") do
+      nil ->
+        [
+          {:zwrap,
+           github: "smartrent/zipato-zwrap", ref: "587bb30048b537a0e2659c7eca2955c98332332e"}
+        ]
+
+      path ->
+        [{:zwrap, path: Path.expand(path)}]
+    end
   end
 
   defp dialyzer() do

@@ -11,7 +11,10 @@ defmodule Grizzly.NativeProvisioningIntegrationTest do
   @moduletag timeout: 90_000
 
   setup do
-    core = System.get_env("ZWAVE_CORE_ROOT") || Path.expand("../../zipato-zwave-core", __DIR__)
+    core =
+      System.get_env("ZWAVE_CORE_ROOT") || System.get_env("ZWAVE_STACK_ROOT") ||
+        Map.fetch!(Mix.Project.deps_paths(), :zipato_zwave_core)
+
     fake_root = Path.join(core, "tests/integration/fake_ncp")
     python = System.find_executable("python3") || raise "Python 3 required"
     {:ok, socket} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])

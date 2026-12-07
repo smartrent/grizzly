@@ -18,8 +18,8 @@ defmodule Grizzly.Backends.ZwrapIntegrationTest do
       controller_id: controller_id
     } do
       core =
-        System.get_env("ZWAVE_CORE_ROOT") ||
-          Path.expand("../../zipato-zwave-core", __DIR__)
+        System.get_env("ZWAVE_CORE_ROOT") || System.get_env("ZWAVE_STACK_ROOT") ||
+          Map.fetch!(Mix.Project.deps_paths(), :zipato_zwave_core)
 
       fake_root = Path.join(core, "tests/integration/fake_ncp")
       python = System.find_executable("python3") || raise "Python 3 required"

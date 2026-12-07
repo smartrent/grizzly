@@ -13,11 +13,9 @@ Set the early Mix build input before resolving dependencies:
 GRIZZLY_BACKEND=zipgateway mix deps.get
 GRIZZLY_BACKEND=zipgateway mix test
 
-# Native build, in this three-worktree development layout.
+# Native build, using the pinned GitHub wrapper and core dependencies.
 export GRIZZLY_BACKEND=zwrap
-export GRIZZLY_ZWRAP_PATH=../zwrap-rust
-export ZWAVE_CORE_ROOT=../zipato-zwave-core
-mix deps.get
+mix deps.get --check-locked
 mix compile
 mix test --include zwrap_integration
 ```
@@ -33,8 +31,11 @@ config :grizzly, :backend, :zwrap
 
 The selector defaults to `:zipgateway`. Invalid values fail. Do not set it in
 `runtime.exs`. Consuming projects should keep distinct backend build directories
-and dependency locks. `GRIZZLY_ZWRAP_PATH` selects a dependency location, not
-a runtime backend.
+and dependency locks. The native profile fetches exact GitHub revisions of
+`smartrent/zipato-zwrap` and its source-only `smartrent/zipato-zwave-core`
+dependency. For explicit local development, set `GRIZZLY_ZWRAP_PATH` and
+`ZWAVE_CORE_ROOT` to absolute checkout paths instead. They select source
+locations only, not a runtime backend. There is no implicit sibling fallback.
 
 `Grizzly.Backend.name/0` reports the compiled choice. Startup options may only
 assert that same choice; they cannot change it. Runtime environment changes,
