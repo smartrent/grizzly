@@ -966,3 +966,86 @@ readiness. If an authorized failed-remove attempt is needed for an unavailable
 node, collect the new trace and actual membership. Controller rejection still
 requires physical/network reconciliation; independent IEx recovery audit and
 comprehensive R1–R5 remain open.
+
+### R1 increment: independent offline persistence audit
+
+Continued the mandatory recovery work rather than attempting a new removal
+without physical controller evidence. There is no new hardware result for
+node 9; the previous failed-security recovery slice remains host-validated.
+Added `Grizzly.Backends.Zwrap.Recovery.audit(data_dir)` for the failure case
+where ordinary backend/Directory supervision is stopped or failed. The
+facade refuses live supervision, including a faulted helper with a possibly
+live host SQL worker. The separate wrapper session independently takes the
+same canonical native owner lock. It has no serial port argument and never
+initializes or polls the normal core. Audit consumes the session's sole
+initialization opportunity; other controller commands cannot run there.
+The only possible new file is the ordinary durable lock inode; no store or
+journal is created, migrated, cleared, repaired or retired. Snapshot
+ownership ends at completion; this is not a lasting recovery reservation.
+
+Core `5307929` adds typed configuration format and private read-only SQLite
+audit entry points independent of global datastore initialization. Magic,
+version and minimum configuration length are checked without reading key
+slots into the result or invoking normal NVM init. The DB audit checks a
+regular rollback-mode file, rejects any rollback journal/WAL/shared-memory
+sidecar before SQLite open, uses READONLY/query_only/trusted_schema OFF,
+in-memory temporaries, transaction and a 20-million VM-instruction budget.
+Quick-check, the expected tables/columns and current network schema/identity
+are checked; invalid IDs/duplicate records/duplicate or orphan roots fail
+without returning partial data. Stored identity and sorted cache record flags
+are not live controller membership. Deleted, unsettled native state, missing
+root and known-bad security facts are independent; settled probe-fail does
+not mean a complete interview. Wrapper `7329b90` shares normal ownership,
+bounds regular file reads, classifies recognized markers without echoing
+unknown bytes, checks provisioning header only (nonempty records explicitly
+unverified), copies 4,000 fixed record flags and decodes them into lists.
+12-second port deadline plus caller margin, 2-second lock wait, fixed file
+size/work limits. The existing reader EOF process retirement path also covers
+a blocked audit. Grizzly `31c0f16` exposes the independent IEx operation;
+Hub `132bc210` documents console use. No change to RF membership, security
+state, ordinary application lifecycle or backend selection.
+
+Evidence `/tmp/zwrap-offline-audit.FVIiuA` (retained at
+`/workspace/smrt/zwrap-validation-evidence/zwrap-offline-audit.FVIiuA`):
+
+- Actual-helper integration calls audit after a failed normal Grizzly startup
+  with both recovery markers and mismatched persisted controller identity.
+  Reports actual stored ID/records, intact marker pair, format/header facts;
+  before/after file fingerprints identical. Detects truncated configuration,
+  unresolved rollback sidecar, missing root and known-bad records; unchanged
+  original strict startup path then reconciles and completes normal lifecycle.
+  Also refuses live facade and a live standalone OS owner. Final focused
+  two integration cases pass after adding the facade guard/known-bad audit
+  assertion. No new real RF operations from the offline audit itself.
+- Standalone `elixir -pa` smoke with neither Grizzly nor Zwrap application
+  started returns actual missing-store results (`standalone.log`). Wrapper
+  tests cover missing files/parent, corrupt stores/unknown markers, oversized
+  marker and symlink rejection, WAL mode/sidecar preservation, and mutual
+  exclusion of audit and mutable init in one session. Twelve focused port/
+  audit tests pass. Strict C persistence regression covers missing root,
+  separate deleted/known-bad/unsettled flags, duplicate root, schema failure,
+  refusal of live DB and missing-file noncreation.
+- Native 93, wrapper 69, Rust 38, legacy 1,196 + 53 doctests (six excluded),
+  strict Clippy/Credo, C persistence/init-settings/serial sanitizer tests
+  pass. Earlier Rust compile/API-coverage guard failures retained; fixed
+  shared-lock test call sites and included the separate audit module in the
+  existing public-core-header drift guard. No unexpected sanitizer finding
+  in the selected strict harnesses. Final guard additions covered by focused
+  tests and native Credo; this is not a fresh complete parity matrix.
+- Macaw AArch64 helper ABI 5, ELF 183/class 2, loader
+  `/lib/ld-linux-aarch64.so.1`, SHA-256
+  `60e03f987c258f9afb92257aaa611b38c3ba2affd63d96bfcec789dbb0b0e538`;
+  cross-helper verification, not assembled firmware or physical acceptance.
+  Validated/committed manifests retained in the evidence directory.
+
+Validated core `530792959b57fd082f7d8da9677b847b6ca24683`, wrapper
+`7329b901dee3d444d177257b1e50dac794e40322`, Grizzly
+`31c0f165f1d5b18cfc94432dc9f8f445347970a4`, Hub
+`132bc2104bf77acf82304b5de593d71acdcc51bf`. Next R1 step is a genuine
+independent live identity/role/classic+LR membership observation without
+normal mutable startup, then full provisioning/key availability/application
+and backup provenance, evidence-backed plans and bounded console repair/
+resumption. Current `radio: :not_inspected` is deliberately explicit.
+Stable console boot despite application failure/watchdog and R2–R5 remain
+mandatory and unaccepted; do not use a successful audit to authorize journal
+deletion, reset, or arbitrary changes to security/membership.
