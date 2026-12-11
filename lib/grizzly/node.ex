@@ -3,6 +3,7 @@ defmodule Grizzly.Node do
   Functions for working directly with a Z-Wave node
   """
 
+  alias Grizzly.RecoveryQuery
   alias Grizzly.Report
   alias Grizzly.SeqNumber
   alias Grizzly.VirtualDevices
@@ -82,6 +83,84 @@ defmodule Grizzly.Node do
       end
 
       {:ok, report}
+    end
+  end
+
+  @doc """
+  Get a node description suitable for recovering an application device.
+
+  Unlike the raw `get_info/2` diagnostic, a partial native interview is an
+  explicit pending result. A complete offline description retains its actual
+  health status. A known failed-security member returns a description with
+  no usable command classes and `security_state: :failed`. Known current
+  grants are returned as names, not native bit masks. Missing evidence is not
+  inferred as an unsecured node or historical inclusion success.
+
+  Defaults to cache-only; an explicit refresh uses the normal backend policy.
+  Legacy reports retain their existing description semantics and don't claim
+  completion or security metadata that their reports cannot establish.
+  """
+  @spec get_description(ZWave.node_id() | VirtualDevices.id(), keyword()) ::
+          Grizzly.send_command_response()
+  def get_description(node_id, opts \\ []) do
+    opts = Keyword.put_new(opts, :max_age, :infinity)
+
+    if Grizzly.Backend.zwrap?() and not match?({:virtual, _}, node_id) do
+      native_description(node_id, opts)
+    else
+      get_info(node_id, opts)
+    end
+  end
+
+  defp native_description(node_id, opts) do
+    deadline = RecoveryQuery.deadline(opts)
+
+    with {:ok, context} <- RecoveryQuery.context(),
+         {:ok, query_opts} <- RecoveryQuery.options(opts, deadline),
+         {:ok, %Report{type: :command, status: :complete, command: command} = report} <-
+           get_info(node_id, query_opts),
+         {:ok, command} <- recovery_description(command),
+         {:ok, list_opts} <- RecoveryQuery.options(opts, deadline),
+         {:ok, members} <- Grizzly.Network.current_members(context.controller_id, list_opts),
+         :ok <- RecoveryQuery.unchanged(context, deadline),
+         true <- Command.param!(command, :node_id) in members do
+      {:ok, %{report | command: command}}
+    else
+      false -> {:error, :node_unknown}
+      {:ok, %Report{type: :timeout}} = timeout -> timeout
+      {:error, _} = error -> error
+      _ -> {:error, :node_info_unavailable}
+    end
+  end
+
+  defp recovery_description(%Command{params: params} = command) do
+    cond do
+      params[:status] == :unknown ->
+        {:error, :node_unknown}
+
+      params[:security_failed?] == true ->
+        {:ok,
+         %{
+           command
+           | params:
+               Keyword.merge(params,
+                 security_state: :failed,
+                 granted_keys: nil,
+                 command_classes: []
+               )
+         }}
+
+      params[:interview_complete?] != true ->
+        {:error, :interview_pending}
+
+      params[:granted_keys_mask] in 0..7 or params[:granted_keys_mask] in 128..135 ->
+        keys = ZWave.Security.byte_to_keys(params[:granted_keys_mask])
+
+        {:ok,
+         %{command | params: Keyword.merge(params, security_state: :known, granted_keys: keys)}}
+
+      true ->
+        {:error, :security_metadata_unavailable}
     end
   end
 

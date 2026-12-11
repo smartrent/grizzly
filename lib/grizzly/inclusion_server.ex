@@ -381,15 +381,20 @@ defmodule Grizzly.InclusionServer do
   def handle_report(%Command{name: name} = command, node_id, state)
       when name in [:node_add_status, :extended_node_add_status] do
     report = Report.new(:complete, :command, node_id, command: command)
-    send_to_handler(state, report)
 
     state =
-      state
-      |> node_add_complete(command)
-      |> remove_handler()
-      |> set_status(:idle)
+      if Grizzly.Backend.zwrap?() do
+        # Publish the actual inclusion facts before a consumer observes the
+        # terminal report. Do not change handler ownership/status prematurely.
+        completed = node_add_complete(state, command)
+        send_to_handler(state, report)
+        completed
+      else
+        send_to_handler(state, report)
+        node_add_complete(state, command)
+      end
 
-    {:noreply, state}
+    {:noreply, state |> remove_handler() |> set_status(:idle)}
   end
 
   def handle_report(%Command{name: :learn_mode_set_status} = command, node_id, state) do
@@ -477,7 +482,9 @@ defmodule Grizzly.InclusionServer do
     if status not in [:failed, :cancelled] and
          (not Grizzly.Backend.zwrap?() or
             (node_id in 1..232 or node_id in 256..4000)) do
-      granted_keys = Command.param(cmd, :granted_keys, [])
+      granted_keys =
+        Command.param(cmd, :granted_keys, if(Grizzly.Backend.zwrap?(), do: nil, else: []))
+
       kex_fail_type = Command.param(cmd, :kex_fail_type, nil)
       dsk = Command.param(cmd, :input_dsk, state.dsk)
 

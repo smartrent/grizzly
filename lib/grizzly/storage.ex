@@ -38,7 +38,7 @@ defmodule Grizzly.Storage do
 
   @type node_inclusion_info() :: %{
           status: NMI.node_add_status(),
-          granted_keys: [Security.key()],
+          granted_keys: [Security.key()] | nil,
           kex_fail_type: Security.key_exchange_fail_type() | nil,
           smartstart?: boolean()
         }

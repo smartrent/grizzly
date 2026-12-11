@@ -44,6 +44,9 @@ defmodule Grizzly.Backends.Zwrap do
   @doc "Actual controller identity and negotiated payload capacity."
   def identity(), do: GenServer.call(__MODULE__, :identity)
 
+  @doc false
+  def recovery_context(), do: GenServer.call(__MODULE__, :recovery_context)
+
   @doc "Current native operation reservation and most recent observed outcome."
   def management_status(), do: GenServer.call(__MODULE__, :management_status)
 
@@ -273,6 +276,17 @@ defmodule Grizzly.Backends.Zwrap do
   @impl GenServer
   def handle_call(:ready?, _from, state),
     do: {:reply, available?(state) and not Map.has_key?(state.operations, :reset), state}
+
+  def handle_call(:recovery_context, _from, state) do
+    result =
+      if available?(state) and state.operations == %{} and is_nil(state.native_operation) do
+        {:ok, %{controller_id: state.controller_id, token: {state.epoch, state.last_management}}}
+      else
+        {:error, :controller_unavailable}
+      end
+
+    {:reply, result, state}
+  end
 
   def handle_call(:management_status, _from, state) do
     {:reply,
@@ -609,6 +623,7 @@ defmodule Grizzly.Backends.Zwrap do
       # or automatically reopen the radio across an uncertain operation.
       {:noreply, invalidate_epoch(%{state | controller: nil, pending: [], sessions: %{}})}
     else
+      Grizzly.Events.broadcast_event(:ready, false)
       {:stop, {:native_controller_exit, reason}, state}
     end
   end
@@ -764,14 +779,13 @@ defmodule Grizzly.Backends.Zwrap do
   @doc false
   def management_retired(state, key) when key in @journaled do
     if is_nil(state.fault) do
-      case Journal.remove(transition_journal(state.path)) do
-        :ok ->
-          Logger.info("Native management transition retired: #{key}")
-          :ok = Directory.resume()
-          state
-
-        _ ->
-          fault(state, :transition_journal_fault)
+      with :ok <- retire_member_facts(state, key),
+           :ok <- Journal.remove(transition_journal(state.path)) do
+        Logger.info("Native management transition retired: #{key}")
+        :ok = Directory.resume()
+        state
+      else
+        _ -> fault(state, :transition_journal_fault)
       end
     else
       state
@@ -779,6 +793,42 @@ defmodule Grizzly.Backends.Zwrap do
   end
 
   def management_retired(state, _key), do: state
+
+  # Only a genuine successful removal, at retirement, retires host metadata.
+  # A foreign exclusion has no local node ID. Keep the durable transition
+  # marker if storage reconciliation cannot complete.
+  defp retire_member_facts(state, key) when key in [:exclusion, :failed_remove] do
+    case state.operations[key][:terminal] do
+      {:report, %{params: params}} ->
+        node = params[:node_id]
+
+        cond do
+          params[:status] != :done ->
+            :ok
+
+          node == 0 and key == :exclusion ->
+            :ok
+
+          key == :failed_remove and node != state.operations[key].command.params[:node_id] ->
+            {:error, :invalid_removed_member}
+
+          node != state.controller_id and (node in 1..232 or node in 256..4000) ->
+            Grizzly.Storage.delete_matches(["node", Integer.to_string(node)])
+
+          true ->
+            {:error, :invalid_removed_member}
+        end
+
+      _ ->
+        :ok
+    end
+  rescue
+    _ -> {:error, :storage_reconciliation_failed}
+  catch
+    :exit, _ -> {:error, :storage_reconciliation_failed}
+  end
+
+  defp retire_member_facts(_state, _key), do: :ok
 
   defp read_identity(state) do
     case state.api.control(state.controller, :capabilities, []) do

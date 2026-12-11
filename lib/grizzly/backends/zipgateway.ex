@@ -29,7 +29,19 @@ defmodule Grizzly.Backends.Zipgateway do
 
   def post_children(_), do: [ReadyChecker]
   def controller_id(), do: 1
-  def ready?(), do: ReadyChecker.ready?()
+
+  def ready?() do
+    ReadyChecker.ready?()
+  catch
+    :exit, _ -> false
+  end
+
+  def recovery_context() do
+    if ready?(),
+      do: {:ok, %{controller_id: controller_id(), token: home_id()}},
+      else: {:error, :controller_unavailable}
+  end
+
   def listening_mode(node), do: Database.listening_mode(node)
   def home_id(), do: inspection(&LogMonitor.home_id/1)
   def network_keys(), do: inspection(&LogMonitor.network_keys/1)

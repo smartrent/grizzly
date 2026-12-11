@@ -64,6 +64,7 @@ defmodule Grizzly.VirtualDevices do
         handler = opts[:inclusion_handler] || VirtualDevicesRegistry.get_handler()
 
         notify_registration(device_entry, handler)
+        Grizzly.Events.broadcast_event(:virtual_device_registered, device_entry.id)
 
         {:ok, device_entry.id}
 

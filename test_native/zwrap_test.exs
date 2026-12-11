@@ -88,6 +88,108 @@ defmodule Grizzly.Backends.ZwrapTest do
     assert Command.param!(report, :node_ids) == [1, 232, 256, 4000]
   end
 
+  test "recovery inventory requires a completed local description and fresh membership", %{
+    controller: c
+  } do
+    fields = recovery_info(1)
+    task = Task.async(fn -> Grizzly.Network.recovery_inventory() end)
+    assert_receive {:native_call, :get_node_info, [1, 15]}
+    API.emit(c, :node_info_report, %{fields | interview_complete?: false})
+    assert {:error, :interview_pending} = Task.await(task)
+    refute_receive {:native_call, :get_node_list, []}, 50
+
+    task = Task.async(fn -> Grizzly.Network.recovery_inventory() end)
+    assert_receive {:native_call, :get_node_info, [1, 15]}
+    API.emit(c, :node_info_report, fields)
+    assert_receive {:native_call, :get_node_list, []}
+
+    API.emit(c, :node_list_report, %{
+      result: :success,
+      list_status: :no_guarantee,
+      controller_id: 1,
+      node_ids: [1, 9]
+    })
+
+    assert {:error, :inventory_outdated} = Task.await(task)
+
+    task = Task.async(fn -> Grizzly.Network.recovery_inventory() end)
+    assert_receive {:native_call, :get_node_info, [1, 15]}
+    API.emit(c, :node_info_report, fields)
+    assert_receive {:native_call, :get_node_list, []}
+    emit_recovery_members(c, [1, 9])
+    assert {:ok, %{controller_id: 1, node_ids: [1, 9]}} = Task.await(task)
+  end
+
+  test "recovery descriptions distinguish pending, offline and failed security", %{controller: c} do
+    fields = %{recovery_info(9) | result: :error, status: :not_responding}
+    task = Task.async(fn -> Grizzly.Node.get_description(9) end)
+    assert_receive {:native_call, :get_node_info, [9, 15]}
+    API.emit(c, :node_info_report, %{fields | interview_complete?: false})
+    assert {:error, :interview_pending} = Task.await(task)
+    refute_receive {:native_call, :get_node_list, []}, 50
+
+    for {info, security, keys} <- [
+          {fields, :known, [:s0, :s2_access_control]},
+          {%{fields | interview_complete?: false, security_failed?: true, granted_keys_mask: 0},
+           :failed, nil}
+        ] do
+      task = Task.async(fn -> Grizzly.Node.get_description(9) end)
+      assert_receive {:native_call, :get_node_info, [9, 15]}
+      API.emit(c, :node_info_report, info)
+      assert_receive {:native_call, :get_node_list, []}
+      emit_recovery_members(c, [1, 9])
+      assert {:ok, %Report{command: report}} = Task.await(task)
+      assert report.params[:status] == :not_responding
+      assert report.params[:security_state] == security
+      assert report.params[:granted_keys] == keys
+      if security == :failed, do: assert(report.params[:command_classes] == [])
+    end
+
+    task = Task.async(fn -> Grizzly.Node.get_description(9) end)
+    assert_receive {:native_call, :get_node_info, [9, 15]}
+    API.emit(c, :node_info_report, fields)
+    assert_receive {:native_call, :get_node_list, []}
+    emit_recovery_members(c, [1])
+    assert {:error, :node_unknown} = Task.await(task)
+
+    # An intervening actual management retirement invalidates the observation,
+    # even if the new network still contains the same numeric node ID.
+    task = Task.async(fn -> Grizzly.Node.get_description(9) end)
+    assert_receive {:native_call, :get_node_info, [9, 15]}
+    API.emit(c, :node_info_report, fields)
+    assert_receive {:native_call, :get_node_list, []}
+    API.emit(c, :management_event, %{active: false, operation_id: 7, kind: :inclusion})
+    emit_recovery_members(c, [1, 9])
+    assert {:error, :controller_changed} = Task.await(task)
+  end
+
+  defp emit_recovery_members(controller, ids) do
+    API.emit(controller, :node_list_report, %{
+      result: :success,
+      list_status: :latest_list,
+      controller_id: 1,
+      node_ids: ids
+    })
+  end
+
+  defp recovery_info(node_id) do
+    %{
+      node_id: node_id,
+      result: :success,
+      status: :ok,
+      interview_complete?: true,
+      security_failed?: false,
+      age: 0,
+      capability: 128,
+      security: 0,
+      granted_keys_mask: 132,
+      basic_device_class: 4,
+      generic_device_class: 16,
+      specific_device_class: 1,
+      command_class_bytes: <<0x25, 0xF1, 0, 0x86>>
+    }
+  end
+
   test "node info age mapping, partial results and late callback ownership", %{controller: c} do
     task = Task.async(fn -> Grizzly.Node.get_info(310, force_update: true, timeout: 100) end)
     assert_receive {:native_call, :get_node_info, [310, 0]}
@@ -816,11 +918,15 @@ defmodule Grizzly.Backends.ZwrapTest do
   end
 
   test "late management reports cannot complete another operation", %{controller: c} do
+    :ok = Grizzly.Storage.put(["node", "2", "info"], :retire)
+    :ok = Grizzly.Storage.put(["node", "3", "info"], :preserve)
     task = Task.async(fn -> Grizzly.Network.remove_failed_node(node_id: 2) end)
     assert_receive {:native_call, :remove_failed_node, [2]}
     old = :sys.get_state(Backend).operations.failed_remove.operation_id
+    assert Grizzly.Storage.get_node_info(2) == :retire
     API.emit(c, :failed_node_remove_status, %{result: :success, node_id: 2})
     assert {:ok, %Report{command: %{name: :failed_node_remove_status}}} = Task.await(task)
+    assert Grizzly.Storage.get_node_info(2) == nil
     task = Task.async(fn -> Grizzly.Network.remove_failed_node(node_id: 3) end)
     assert_receive {:native_call, :remove_failed_node, [3]}
     API.emit(c, :failed_node_remove_status, %{operation_id: old, result: :success, node_id: 2})
@@ -829,6 +935,7 @@ defmodule Grizzly.Backends.ZwrapTest do
     API.emit(c, :failed_node_remove_status, %{result: :error, node_id: 3})
     assert {:ok, %Report{command: cmd}} = Task.await(task)
     assert Command.param!(cmd, :node_id) == 3
+    assert Grizzly.Storage.get_node_info(3) == :preserve
   end
 
   test "uncertain destructive operation prevents automatic helper restart", %{controller: c} do

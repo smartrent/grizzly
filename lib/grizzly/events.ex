@@ -5,8 +5,16 @@ defmodule Grizzly.Events do
   ## Events
 
   ### Ready
-  This event is emitted when Z/IP Gateway has started and Grizzly is ready to
-  process commands.
+  This event reports a controller runtime readiness transition. Subscribe
+  before checking `Grizzly.ready?/0` to also discover an already-started
+  runtime; use `Grizzly.Network.recovery_inventory/1` for recovery-grade
+  inventory. An event alone is not proof of application recovery.
+
+  ### Virtual registration
+  `:virtual_device_registered` reports a real local registry entry after the
+  configured registration callback returns. It is not confirmation that the
+  application's device services started. Subscribe before reading
+  `Grizzly.VirtualDevices.list_nodes/0` to observe early and late registrations.
 
   ### OTW Firmware Update
   This event is emitted when updating the firmware on the Z-Wave module. The
@@ -22,7 +30,13 @@ defmodule Grizzly.Events do
   alias Grizzly.Report
   alias Grizzly.ZWave.Command
 
-  @type event :: :ready | :otw_firmware_update | :serial_api_status | :raw_frame | :native_event
+  @type event ::
+          :ready
+          | :otw_firmware_update
+          | :serial_api_status
+          | :raw_frame
+          | :native_event
+          | :virtual_device_registered
   @type subject :: event() | Grizzly.command() | Grizzly.node_id() | {:node, Grizzly.node_id()}
   @type subscriptions :: [
           event: list(event()),
@@ -39,7 +53,8 @@ defmodule Grizzly.Events do
                    :otw_firmware_update,
                    :serial_api_status,
                    :raw_frame,
-                   :native_event
+                   :native_event,
+                   :virtual_device_registered
                  ]
 
   @spec child_spec(any()) :: Supervisor.child_spec()

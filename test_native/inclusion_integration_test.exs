@@ -315,6 +315,8 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     assert Command.param!(removed, :node_id) == 2
     await_idle(context.controller)
     assert {:ok, [1]} = Grizzly.all_node_ids()
+    assert Grizzly.Storage.get_node_info(2) == nil
+    assert Grizzly.Storage.get_node_inclusion_info(2) == nil
   end
 
   @tag controller_id: 7, mailbox_fixture: true
@@ -472,6 +474,10 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     assert Command.param!(failed, :security_failed?)
     refute Command.param!(failed, :interview_complete?)
     assert Command.param!(failed, :granted_keys_mask) == 0
+    assert {:ok, %Report{command: description}} = Grizzly.Node.get_description(2)
+    assert description.params[:security_state] == :failed
+    assert description.params[:granted_keys] == nil
+    assert description.params[:command_classes] == []
     # Even explicit cache refresh must not turn a failed security exchange
     # into an ordinary reinterview (or start a new RF operation).
     assert {:ok, %Report{command: refreshed}} = Grizzly.Node.get_info(2, force_update: true)
@@ -576,6 +582,9 @@ defmodule Grizzly.NativeInclusionIntegrationTest do
     await_idle(context.controller)
     assert {:ok, %Report{command: cached}} = Grizzly.Node.get_info(2, max_age: :infinity)
     assert Command.param!(cached, :granted_keys_mask) == 1
+    assert {:ok, %Report{command: description}} = Grizzly.Node.get_description(2)
+    assert description.params[:security_state] == :known
+    assert description.params[:granted_keys] == [:s2_unauthenticated]
   end
 
   @tag controller_id: 7

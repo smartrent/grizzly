@@ -5,6 +5,7 @@ defmodule Grizzly.Network do
 
   alias Grizzly.Associations
   alias Grizzly.Connections
+  alias Grizzly.RecoveryQuery
   alias Grizzly.Report
   alias Grizzly.SeqNumber
   alias Grizzly.VirtualDevices
@@ -67,6 +68,86 @@ defmodule Grizzly.Network do
 
       error ->
         error
+    end
+  end
+
+  @doc """
+  Observe a fresh controller inventory for application recovery.
+
+  On the native backend, the local controller description must also be usable.
+  This does not wait for every remote member to be interviewed or reachable.
+  Virtual members come from the actual local registry. This is an observation,
+  not a lease on the network or evidence of application device readiness.
+  """
+  @spec recovery_inventory(keyword()) :: {:ok, map()} | {:error, term()}
+  def recovery_inventory(opts \\ []) do
+    deadline = RecoveryQuery.deadline(opts)
+
+    with {:ok, context} <- RecoveryQuery.context(),
+         {:ok, query_opts} <- RecoveryQuery.options(opts, deadline),
+         :ok <- recovery_local_description(context.controller_id, query_opts),
+         {:ok, list_opts} <- RecoveryQuery.options(opts, deadline),
+         {:ok, members} <- current_members(context.controller_id, list_opts),
+         :ok <- RecoveryQuery.unchanged(context, deadline) do
+      {:ok,
+       %{
+         controller_id: context.controller_id,
+         node_ids: Enum.uniq(members ++ VirtualDevices.list_nodes())
+       }}
+    end
+  end
+
+  defp recovery_local_description(id, opts) do
+    if Grizzly.Backend.zwrap?() do
+      case Grizzly.Node.get_info(
+             id,
+             opts |> Keyword.delete(:force_update) |> Keyword.put(:max_age, :infinity)
+           ) do
+        {:ok, %Report{type: :command, status: :complete, command: command}} ->
+          if command.params[:node_id] == id and command.params[:status] == :ok and
+               command.params[:interview_complete?] == true,
+             do: :ok,
+             else: {:error, :interview_pending}
+
+        {:error, _} = error ->
+          error
+
+        _ ->
+          {:error, :node_info_unavailable}
+      end
+    else
+      :ok
+    end
+  end
+
+  @doc false
+  def current_members(controller_id, opts) do
+    case get_node_ids(Keyword.drop(opts, [:node_id, :max_age, :force_update])) do
+      {:ok,
+       %Report{
+         type: :command,
+         status: :complete,
+         command: %{name: :node_list_report, params: params}
+       }} ->
+        cond do
+          params[:status] != :latest ->
+            {:error, :inventory_outdated}
+
+          params[:controller_id] != controller_id ->
+            {:error, :controller_changed}
+
+          not is_list(params[:node_ids]) or controller_id not in params[:node_ids] ->
+            {:error, :inventory_unavailable}
+
+          true ->
+            {:ok, params[:node_ids]}
+        end
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        {:error, :inventory_unavailable}
     end
   end
 

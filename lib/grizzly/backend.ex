@@ -32,6 +32,8 @@ defmodule Grizzly.Backend do
   @doc false
   defdelegate ready?(), to: @runtime
   @doc false
+  defdelegate recovery_context(), to: @runtime
+  @doc false
   defdelegate controller_id(), to: @runtime
   @doc false
   defdelegate home_id(), to: @runtime
